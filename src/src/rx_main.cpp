@@ -142,10 +142,10 @@ uint8_t DataUlBuffer[ELRS_DATA_UL_BUFFER];
 static uint8_t NextTelemetryType = PACKET_TYPE_LINKSTATS;
 static bool telemBurstValid;
 #if defined(STARBOUND_RECEIVER)
-// Starbound receivers boot in one-way Broadcast mode for show operations.
-// Pilot mode remains available through the MAVLink mode command.
-static constexpr bool StarboundBroadcastModeDefault = true;
+// Pilot mode provides stick control and return telemetry to the Ranger.
+static constexpr bool StarboundBroadcastModeDefault = false;
 static constexpr expresslrs_RFrates_e StarboundPacketRate = RATE_LORA_2G4_500HZ;
+static constexpr expresslrs_RFrates_e StarboundPilotPacketRate = RATE_LORA_2G4_333HZ_8CH;
 static volatile bool ReceiverInBroadcastMode;
 static uint8_t StarboundNormalUid[UID_LEN];
 static bool StarboundNormalWebserverPreventAutoStart;
@@ -1860,7 +1860,7 @@ void starboundReceiverSetBroadcastMode(bool enabled)
     memcpy(UID, StarboundNormalUid, UID_LEN);
     OtaUpdateCrcInitFromUid();
     FHSSrandomiseFHSSsequence(OtaGetUidSeed());
-    const uint8_t normalRateIndex = enumRatetoIndexSafe(StarboundPacketRate);
+    const uint8_t normalRateIndex = enumRatetoIndexSafe(StarboundPilotPacketRate);
     SetRFLinkRate(normalRateIndex, false);
     scanIndex = normalRateIndex;
     RFmodeCycleMultiplier = RFmodeCycleMultiplierSlow / 2;
@@ -2282,12 +2282,9 @@ void setup()
         // Init EEPROM and load config, checking powerup count
         setupConfigAndPocCheck();
 #if defined(STARBOUND_RECEIVER)
-        if (StarboundBroadcastModeDefault)
-        {
-            // Broadcast mode always talks MAVLink to the Starbound STM32.
-            config.SetSerialProtocol(PROTOCOL_MAVLINK);
-            config.Commit();
-        }
+        config.SetSerialProtocol(PROTOCOL_MAVLINK);
+        config.SetRateInitialIdx(enumRatetoIndexSafe(StarboundPilotPacketRate));
+        config.Commit();
 #endif
         setupTarget();
         // If serial is not already defined, then see if there is serial pin configured in the PWM configuration

@@ -383,8 +383,76 @@ static bool initialize()
     return GPIO_PIN_LED_WS2812 != UNDEF_PIN;
 }
 
+#if defined(TARGET_TX) && defined(STARBOUND_RANGER)
+extern volatile uint32_t starboundRangerTransmitFlashUntil;
+extern volatile uint32_t starboundRangerTransmitColor;
+extern volatile bool starboundRangerEmergencyActive;
+extern volatile uint32_t starboundRangerRfTransmitUntil;
+extern volatile uint32_t starboundRangerRfReceiveUntil;
+static uint32_t starboundRangerStartupAt;
+
+static int starboundRangerStatusLED()
+{
+    const uint32_t now = millis();
+    const uint32_t elapsed = now - starboundRangerStartupAt;
+    if (elapsed < 2000U)
+    {
+        blinkyColor.s = 255;
+        if (elapsed < 1100U)
+        {
+            blinkyColor.h = (elapsed * 255U) / 1100U;
+            blinkyColor.v = 160;
+        }
+        else if (elapsed < 1400U)
+        {
+            blinkyColor.h = 255;
+            blinkyColor.v = 160U - ((elapsed - 1100U) * 160U) / 300U;
+        }
+        else
+        {
+            blinkyColor.h = 85;
+            blinkyColor.v = ((elapsed - 1400U) * 128U) / 600U;
+        }
+        WS281BsetLED(HsvToRgb(blinkyColor));
+        return 20;
+    }
+
+    const uint32_t commandColor = starboundRangerTransmitColor;
+    if ((int32_t)(starboundRangerTransmitFlashUntil - now) > 0 &&
+        commandColor != 0xFFFF00)
+    {
+        WS281BsetLED(commandColor);
+        return 20;
+    }
+    if (starboundRangerEmergencyActive)
+    {
+        WS281BsetLED(0xFF0000);
+        return 20;
+    }
+
+    // Separate time slots keep TX and RX visible even under continuous traffic.
+    const uint32_t phase = now % 300U;
+    uint32_t color = 0;
+    if (phase < 100U && (int32_t)(starboundRangerRfTransmitUntil - now) > 0)
+    {
+        color = 0xFFFF00;
+    }
+    else if (phase >= 100U && phase < 200U &&
+             (int32_t)(starboundRangerRfReceiveUntil - now) > 0)
+    {
+        color = 0x0000FF;
+    }
+    WS281BsetLED(color);
+    return 20;
+}
+#endif
+
 static int start()
 {
+#if defined(TARGET_TX) && defined(STARBOUND_RANGER)
+    starboundRangerStartupAt = millis();
+    return starboundRangerStatusLED();
+#endif
     blinkyState = STARTUP;
     #if defined(PLATFORM_ESP32)
     // Only do the blinkies if it was NOT a software reboot
@@ -401,6 +469,12 @@ static int start()
 
 static int timeout()
 {
+#if defined(TARGET_TX) && defined(STARBOUND_RANGER)
+    if (connectionState < MODE_STATES || connectionState == noCrossfire)
+    {
+        return starboundRangerStatusLED();
+    }
+#endif
     if (blinkyState == STARTUP && connectionState < FAILURE_STATES)
     {
         return blinkyUpdate();

@@ -221,10 +221,16 @@ void SerialMavlink::sendQueuedData(uint32_t maxBytesToSend)
 #if defined(STARBOUND_RECEIVER)
     const bool broadcastMode = starboundReceiverIsBroadcastMode();
     constexpr uint32_t BROADCAST_RADIO_STATUS_INTERVAL = 1000;
+    // Pilot mode: ArduPilot uses RADIO_STATUS.txbuf for MAVLink flow control.
+    // The 1 KB input buffer fills in ~20 ms at 460800 baud, so 1 Hz reports are
+    // far too slow and param/mission downloads overflow and get re-requested.
+    // 20 Hz keeps flow control effective without flooding the FC UART.
+    constexpr uint32_t PILOT_RADIO_STATUS_INTERVAL = 50;
     // RADIO_STATUS is state/diagnostic telemetry, not an RC transport clock.
     // Sending it at 100 Hz needlessly competes with the 100 Hz override stream
     // on the flight-controller UART and can exhaust ArduPilot's receive budget.
-    const uint32_t radioStatusInterval = BROADCAST_RADIO_STATUS_INTERVAL;
+    const uint32_t radioStatusInterval = broadcastMode
+        ? BROADCAST_RADIO_STATUS_INTERVAL : PILOT_RADIO_STATUS_INTERVAL;
     const uint16_t statusRxCounter = broadcastMode
         ? starboundReceiverHardwareErrors() : pilotRcFramesReceived;
     const uint16_t statusTxCounter = broadcastMode
@@ -258,8 +264,9 @@ void SerialMavlink::sendQueuedData(uint32_t maxBytesToSend)
         }
     }
 
-    // Both modes report status once per second. Pilot RC overrides retain their
-    // independent 100 Hz cadence. Broadcast keeps the last RF-chip RSSI until
+    // Both modes report status periodically (1 Hz broadcast, 20 Hz pilot for
+    // flow control). Pilot RC overrides retain their independent 100 Hz
+    // cadence. Broadcast keeps the last RF-chip RSSI until
     // another valid packet arrives; sparse show traffic must not read as 0.
     if ((now - lastSentFlowCtrl) > radioStatusInterval)
     {
@@ -456,13 +463,47 @@ void SerialMavlink::forwardMessage(const uint8_t *data)
         }
     }
 
-    // The stubborn receiver has reassembled an ordered portion of the MAVLink
-    // byte stream. Forward it verbatim in both modes. A frame such as
-    // GPS_RTCM_DATA may span several ELRS payloads, and ArduPilot's parser will
-    // reconstruct it after the bytes reach the UART. Parsing and reserializing
-    // here would reject unknown dialect messages and invalidate signatures.
-    const bool queued = queueSerialBytes(
-        data + CRSF_FRAME_NOT_COUNTED_BYTES, data[1]);
+    // The stubborn receiver delivers an ordered byte stream in <=64 byte chunks,
+    // so one GPS_RTCM_DATA frame spans several chunks. Locally generated RC
+    // overrides and RADIO_STATUS share the UART queue, so forwarding chunks as
+    // they arrive would splice those frames into the middle of a relayed frame
+    // and ArduPilot would discard it. Reassemble each frame using its length
+    // field and queue it atomically. Bytes are not reserialized, so unknown
+    // dialect messages and signatures pass through unchanged.
+    const uint8_t *chunk = data + CRSF_FRAME_NOT_COUNTED_BYTES;
+    bool queued = true;
+    for (uint8_t i = 0; i < data[1]; ++i)
+    {
+        const uint8_t c = chunk[i];
+        if (uplinkFrameLen == 0 && c != MAVLINK_STX && c != MAVLINK_STX_MAVLINK1)
+        {
+            continue;
+        }
+        uplinkFrame[uplinkFrameLen++] = c;
+        if (uplinkFrameExpected == 0)
+        {
+            if (uplinkFrame[0] == MAVLINK_STX_MAVLINK1 && uplinkFrameLen == 2)
+            {
+                uplinkFrameExpected = uplinkFrame[1] + MAVLINK_CORE_HEADER_MAVLINK1_LEN + 1 + MAVLINK_NUM_CHECKSUM_BYTES;
+            }
+            else if (uplinkFrame[0] == MAVLINK_STX && uplinkFrameLen == 3)
+            {
+                uplinkFrameExpected = uplinkFrame[1] + MAVLINK_NUM_HEADER_BYTES + MAVLINK_NUM_CHECKSUM_BYTES +
+                    ((uplinkFrame[2] & MAVLINK_IFLAG_SIGNED) ? MAVLINK_SIGNATURE_BLOCK_LEN : 0);
+            }
+        }
+        if (uplinkFrameExpected != 0 && uplinkFrameLen >= uplinkFrameExpected)
+        {
+            queued &= queueSerialBytes(uplinkFrame, uplinkFrameLen);
+            uplinkFrameLen = 0;
+            uplinkFrameExpected = 0;
+        }
+        else if (uplinkFrameLen >= sizeof(uplinkFrame))
+        {
+            uplinkFrameLen = 0;
+            uplinkFrameExpected = 0;
+        }
+    }
     if (queued && pilotRcMessageCount > 0)
     {
         pilotMavlinkRcSeen = true;
@@ -500,6 +541,8 @@ void SerialMavlink::ResetState()
     lastPilotMavlinkRcMessage = 0;
     pilotMavlinkRcSeen = false;
     lastBroadcastMessageReceived = 0;
+    uplinkFrameLen = 0;
+    uplinkFrameExpected = 0;
 #endif
 }
 

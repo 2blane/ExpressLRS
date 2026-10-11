@@ -51,6 +51,10 @@ private:
     uint32_t lastBroadcastMessageReceived = 0;
     uint32_t lastBroadcastDiagnostic = 0;
     uint8_t broadcastDiagnosticPage = 0;
+    // Partial uplink MAVLink frame, held until complete (MAVLINK_MAX_PACKET_LEN).
+    uint8_t uplinkFrame[280];
+    uint16_t uplinkFrameLen = 0;
+    uint16_t uplinkFrameExpected = 0;
 #endif
 
     // Variables / constants for Mavlink //
