@@ -32,6 +32,32 @@ void sendMAVLinkTelemetryToBackpack(uint8_t *) {}
 #include "CRSFParser.h"
 #include "CRSFRouter.h"
 #include "MAVLink.h"
+#include "remote_power.h"
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+#include "remote_power_mavlink.h"
+#if defined(PLATFORM_ESP32)
+#include <esp_task_wdt.h>
+#endif
+static volatile bool remoteWakeActive = false;
+static bool remoteWakePending = false;
+static uint8_t remoteWakeSystem = 0;
+static portMUX_TYPE remoteRadioMutex = portMUX_INITIALIZER_UNLOCKED;
+static bool remoteRadioOwned = false;
+bool remotePowerTryRadioLock()
+{
+  portENTER_CRITICAL(&remoteRadioMutex);
+  const bool acquired = !remoteRadioOwned;
+  if (acquired) remoteRadioOwned = true;
+  portEXIT_CRITICAL(&remoteRadioMutex);
+  return acquired;
+}
+void remotePowerUnlockRadio()
+{
+  portENTER_CRITICAL(&remoteRadioMutex);
+  remoteRadioOwned = false;
+  portEXIT_CRITICAL(&remoteRadioMutex);
+}
+#endif
 #include "TXModuleEndpoint.h"
 #include "TXOTAConnector.h"
 #include "TXUSBConnector.h"
@@ -429,7 +455,7 @@ uint8_t adjustSwitchModeForAirRate(OtaSwitchMode_e eSwitchMode, uint8_t packetSi
     return eSwitchMode;
 }
 
-void SetRFLinkRate(uint8_t index) // Set speed of RF link
+void SetRFLinkRate(uint8_t index, bool force = false) // Set speed of RF link
 {
   expresslrs_mod_settings_s *const ModParams = get_elrs_airRateConfig(index);
   expresslrs_rf_pref_params_s *const RFperf = get_elrs_RFperfParams(index);
@@ -445,7 +471,7 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
   }
 #endif
 
-  if ((ModParams == ExpressLRS_currAirRate_Modparams)
+  if (!force && (ModParams == ExpressLRS_currAirRate_Modparams)
     && (RFperf == ExpressLRS_currAirRate_RFperfParams)
     && (subGHz || invertIQ == Radio.IQinverted)
     && (OtaSwitchModeCurrent == newSwitchMode)
@@ -656,6 +682,9 @@ void ICACHE_RAM_ATTR nonceAdvance()
  */
 void ICACHE_RAM_ATTR timerCallback()
 {
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+  if (remoteWakeActive) return;
+#endif
   /* If we are busy writing to EEPROM (committing config changes) then we just advance the nonces, i.e. no SPI traffic */
   if (commitInProgress)
   {
@@ -973,6 +1002,8 @@ void OnPowerGetCalibration(mspPacket_t *packet)
 
 void OnPowerSetCalibration(mspPacket_t *packet)
 {
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return;
   uint8_t index = packet->readByte();
   int8_t value = packet->readByte();
 
@@ -1003,6 +1034,8 @@ void SendUIDOverMSP()
 
 static void EnterBindingMode()
 {
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return;
   if (InBindingMode)
       return;
 
@@ -1127,6 +1160,119 @@ static void HandleUARTout()
   }
 }
 
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+static RemotePower::WakeCommandParser remoteWakeParser[2];
+static void observeRemoteWake(const uint8_t *bytes, size_t size, bool backpack)
+{
+  // Independent state for USB and backpack, and independent of telemetry's
+  // MAVLINK_COMM_0 parser. Commands may span any number of serial reads.
+  const unsigned port = backpack ? 1 : 0;
+  for (size_t i = 0; i < size; ++i) {
+    uint8_t system;
+    if (remoteWakeParser[port].feed(bytes[i], system)) {
+      remoteWakeSystem = system;
+      remoteWakePending = true;
+    }
+  }
+}
+
+static void discardWakeSerialInput()
+{
+  // Wake owns the radio, so incoming normal-link traffic cannot be delivered.
+  // Drain bounded chunks instead of replaying queued OFF/RC frames after boot.
+  // The host must resend commands issued during this dedicated wake interval.
+  Stream *ports[] = {TxUSB, BackpackOrLogStrm};
+  for (unsigned port = 0; port < 2; ++port) {
+    if (port == 1 && ports[1] == ports[0]) continue;
+    for (unsigned budget = 256; budget && ports[port]->available() > 0; --budget)
+      ports[port]->read();
+  }
+}
+
+static void sendRemoteWakeBurst()
+{
+  if (!remoteWakePending) return;
+  if (isArmed || InBindingMode ||
+      (connectionState >= MODE_STATES && connectionState != noCrossfire) || GPIO_PIN_SCK == UNDEF_PIN) {
+    remoteWakePending = false;
+    return;
+  }
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return; // Retry next loop after a short PA-calibration operation.
+  remoteWakePending = false;
+  // Another core may have entered Wi-Fi/BLE while we were acquiring ownership.
+  if (connectionState >= MODE_STATES && connectionState != noCrossfire) return;
+  if (connectionState == noCrossfire) {
+    // This parser has already validated a complete ON command. Do not depend
+    // on the unrelated telemetry/autodetect parser to start a standalone TX.
+    config.SetLinkMode(TX_MAVLINK_MODE);
+    UARTconnected();
+  }
+  remoteWakeActive = true;
+  const bool resumeTimer = hwTimer::running;
+  hwTimer::stop();
+  // Finish any in-flight ELRS packet before taking ownership of SPI and IRQs.
+  delay(20);
+  Radio.WakeAttach();
+  // The receiver rebooted during deep sleep. No partial transfer or pending
+  // shutdown command from the old link may survive into the restored link.
+  DataUlSender.ResetState();
+  DataDlReceiver.ResetState();
+  otaConnector.resetOutputQueue();
+  uartInputBuffer.lock();
+  uartInputBuffer.flush();
+  uartInputBuffer.unlock();
+  discardWakeSerialInput();
+  const bool configured = Radio.WakeConfigure();
+  RemotePower::Identity identity = {};
+  memcpy(identity.uid, UID, sizeof(identity.uid));
+  identity.model = remoteWakeSystem == 0 ? 255 : crsfTransmitter.modelId;
+  identity.system = remoteWakeSystem;
+  uint8_t packet[RemotePower::PacketSize];
+  RemotePower::encode(packet, identity, RemotePower::Wake);
+  const uint32_t started = millis();
+  bool acknowledged = false;
+  while (configured && connectionState < MODE_STATES && millis() - started < RemotePower::BurstMs) {
+#if defined(PLATFORM_ESP32)
+    extern bool loopTaskWDTEnabled;
+    if (loopTaskWDTEnabled) esp_task_wdt_reset();
+#endif
+    Radio.WakeListen();
+    LbtCcaTimerStart();
+    delay(2);
+    if (LbtChannelIsClear(SX12XX_Radio_1) != SX12XX_Radio_NONE)
+      Radio.WakeTransmit(packet, sizeof(packet));
+    Radio.WakeListen();
+    const uint32_t listenStarted = millis();
+    while (millis() - listenStarted < 50) {
+      discardWakeSerialInput();
+      uint8_t reply[RemotePower::PacketSize];
+      if (Radio.WakeRead(reply, sizeof(reply)) &&
+          RemotePower::valid(reply, sizeof(reply), identity, RemotePower::Ack))
+        acknowledged = true;
+      delay(1);
+    }
+    // Broadcast always runs the full burst: one awake drone says nothing
+    // about the other drones' independent ten-second sleep phases.
+    if (remoteWakeSystem != 0 && acknowledged) break;
+  }
+  discardWakeSerialInput();
+  remoteWakeParser[0].reset();
+  remoteWakeParser[1].reset();
+  Radio.WakeRestore();
+  busyTransmitting = false;
+  TelemetryRcvPhase = ttrpTransmitting;
+  const bool restoreLink = connectionState < MODE_STATES;
+  if (restoreLink) {
+    SetRFLinkRate(config.GetRate(), true);
+    syncSpamCounter = syncSpamAmount;
+    LbtCcaTimerStart();
+  }
+  remoteWakeActive = false;
+  if (restoreLink && resumeTimer) hwTimer::resume();
+}
+#endif
+
 static void HandleUARTin()
 {
   if (firmwareOptions.is_airport)
@@ -1151,6 +1297,9 @@ static void HandleUARTin()
   {
     uint8_t buf[size];
     TxUSB->readBytes(buf, size);
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+    observeRemoteWake(buf, size, false);
+#endif
 
     // If the data is MAVLink, then auto change LinkMode and start the radio link
     // since the user might be operating the module as a standalone unit without a handset.
@@ -1184,6 +1333,9 @@ static void HandleUARTin()
     {
       uint8_t buf[size];
       BackpackOrLogStrm->readBytes(buf, size);
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+      observeRemoteWake(buf, size, true);
+#endif
 
       // If the TX is in Mavlink mode, push the bytes into the fifo buffer
       if (config.GetLinkMode() == TX_MAVLINK_MODE)
@@ -1520,6 +1672,9 @@ void loop()
   executeDeferredFunction(micros());
 
   HandleUARTin();
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+  sendRemoteWakeBurst();
+#endif
 
   if (connectionState > MODE_STATES)
   {

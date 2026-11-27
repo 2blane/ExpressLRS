@@ -1,4 +1,5 @@
 #include "devBLE.h"
+#include "remote_power.h"
 
 #if defined(PLATFORM_ESP32)
 
@@ -77,6 +78,8 @@ static bool initialize()
 
 static int timeout()
 {
+    RemotePowerRadioGuard ownership;
+    if (!ownership) return 20;
     BluetoothJoystickBegin();
     return DURATION_NEVER;
 }

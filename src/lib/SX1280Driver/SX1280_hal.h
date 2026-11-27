@@ -34,7 +34,7 @@ public:
 
     SX1280Hal();
 
-    void init();
+    void init(bool attachIrqs = true);
     void end();
     void reset();
 
