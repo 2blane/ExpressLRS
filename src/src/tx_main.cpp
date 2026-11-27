@@ -62,6 +62,10 @@ void remotePowerUnlockRadio()
 #include "TXOTAConnector.h"
 #include "TXUSBConnector.h"
 
+#if defined(STARBOUND_RANGER)
+#include "common/mavlink.h"
+#endif
+
 #if defined(PLATFORM_ESP8266)
 #include <user_interface.h>
 #endif
@@ -80,6 +84,50 @@ FIFO<AP_MAX_BUF_LEN> apOutputBuffer;
 FIFO<UART_INPUT_BUF_LEN> uartInputBuffer;
 
 uint8_t mavlinkSSBuffer[CRSF_MAX_PACKET_LEN]; // Buffer for current stubbon sender packet (mavlink only)
+
+#if defined(STARBOUND_RANGER)
+extern StubbornReceiver DataDlReceiver;
+volatile uint32_t starboundRangerTransmitFlashUntil = 0;
+volatile uint32_t starboundRangerTransmitColor = 0xFFFF00;
+volatile bool starboundRangerEmergencyActive = false;
+volatile uint32_t starboundRangerRfTransmitUntil = 0;
+volatile uint32_t starboundRangerRfReceiveUntil = 0;
+constexpr uint8_t STARBOUND_RANGER_QUEUE_DEPTH = 24;
+constexpr uint16_t STARBOUND_RANGER_MAX_MAVLINK_FRAME = 280;
+struct StarboundRangerQueuedFrame
+{
+  uint16_t size;
+  bool isRtcm;
+  uint8_t data[STARBOUND_RANGER_MAX_MAVLINK_FRAME];
+};
+static StarboundRangerQueuedFrame starboundRangerQueue[STARBOUND_RANGER_QUEUE_DEPTH];
+static volatile uint8_t starboundRangerQueueRead = 0;
+static volatile uint8_t starboundRangerQueueWrite = 0;
+static volatile uint8_t starboundRangerQueueCount = 0;
+static volatile uint32_t starboundRangerUsbBytes = 0;
+static volatile uint32_t starboundRangerMavlinkFrames = 0;
+static volatile uint32_t starboundRangerQueueDrops = 0;
+static volatile uint32_t starboundRangerParserResets = 0;
+static volatile uint32_t starboundRangerRfPackets = 0;
+static volatile uint32_t starboundRangerTxDone = 0;
+// RTCM path counters, reported to Mission Planner as STATUSTEXT.
+static volatile uint32_t starboundRangerRtcmIn = 0;
+static volatile uint32_t starboundRangerRtcmThinned = 0;
+static volatile uint32_t starboundRangerRtcmQueueDrops = 0;
+static volatile uint32_t starboundRangerRtcmSent = 0;
+static volatile uint32_t starboundRangerRtcmBytesSent = 0;
+static volatile uint32_t starboundRangerEpochsSent = 0;
+static volatile uint32_t starboundRangerEpochsSkipped = 0;
+#if defined(PLATFORM_ESP32)
+static portMUX_TYPE starboundRangerQueueMux = portMUX_INITIALIZER_UNLOCKED;
+#endif
+extern StubbornSender DataUlSender;
+static uint8_t starboundRangerActiveData[ELRS_DATA_UL_BUFFER];
+static volatile bool starboundRangerRxWifiPending = false;
+static uint8_t starboundRangerActiveFrame[STARBOUND_RANGER_MAX_MAVLINK_FRAME];
+static uint16_t starboundRangerActiveFrameSize = 0;
+static uint16_t starboundRangerActiveFrameOffset = 0;
+#endif
 
 extern bool webserverPreventAutoStart;
 //// MSP Data Handling ///////
@@ -101,6 +149,972 @@ static uint32_t LastTLMpacketRecv_Ms = 0;
 static uint32_t LinkStatsLastReported_Ms = 0;
 static uint32_t RxDisconnected_Ms = 0;
 static bool commitInProgress = false;
+
+#if defined(STARBOUND_RANGER)
+static uint8_t starboundRangerMavlinkFrame[280];
+static uint16_t starboundRangerMavlinkFrameLen = 0;
+static uint32_t starboundRangerMavlinkLastByteUs = 0;
+
+static uint16_t starboundRangerX25CrcAccumulate(uint8_t data, uint16_t crc)
+{
+  data ^= crc & 0xff;
+  data ^= data << 4;
+  return ((((uint16_t)data << 8) | (crc >> 8)) ^ (uint8_t)(data >> 4) ^ ((uint16_t)data << 3));
+}
+
+static uint16_t starboundRangerMavlink2Crc(const uint8_t *frame, uint8_t payloadLen, uint8_t crcExtra)
+{
+  uint16_t crc = 0xffff;
+  for (uint16_t i = 1; i < 10U + payloadLen; ++i)
+  {
+    crc = starboundRangerX25CrcAccumulate(frame[i], crc);
+  }
+  return starboundRangerX25CrcAccumulate(crcExtra, crc);
+}
+
+static bool starboundRangerPowerFromMilliwatts(float milliwatts, PowerLevels_e &power)
+{
+  struct PowerMapping
+  {
+    uint16_t milliwatts;
+    PowerLevels_e power;
+  };
+  static constexpr PowerMapping mappings[] = {
+    {25, PWR_25mW},
+    {50, PWR_50mW},
+    {100, PWR_100mW},
+    {250, PWR_250mW},
+    {500, PWR_500mW},
+    {1000, PWR_1000mW},
+  };
+
+  for (const PowerMapping &mapping : mappings)
+  {
+    if (milliwatts == mapping.milliwatts &&
+        mapping.power >= POWERMGNT::getMinPower() &&
+        mapping.power <= POWERMGNT::getMaxPower())
+    {
+      power = mapping.power;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void starboundRangerSendCommandAck(uint16_t command, uint8_t result,
+                                          int32_t resultParam,
+                                          uint8_t targetSystem,
+                                          uint8_t targetComponent)
+{
+  mavlink_message_t ack;
+  mavlink_msg_command_ack_pack(
+    255,
+    MAV_COMP_ID_TELEMETRY_RADIO,
+    &ack,
+    command,
+    result,
+    result == MAV_RESULT_ACCEPTED ? 100 : UINT8_MAX,
+    resultParam,
+    targetSystem,
+    targetComponent);
+  uint8_t buffer[MAVLINK_MAX_PACKET_LEN];
+  const uint16_t length = mavlink_msg_to_send_buffer(buffer, &ack);
+  TxUSB->write(buffer, length);
+}
+
+static bool starboundRangerInspectMavlinkFrame(const uint8_t *frame, uint16_t frameLen)
+{
+  constexpr uint32_t STARBOUND_MSG_ID_COMMAND_LONG = 76;
+  constexpr uint32_t STARBOUND_MSG_ID_LED_CONTROL = 186;
+  constexpr uint8_t STARBOUND_COMMAND_LONG_CRC_EXTRA = 152;
+  constexpr uint8_t STARBOUND_LED_CONTROL_CRC_EXTRA = 72;
+  constexpr uint16_t MAVLINK_COMMAND_NAV_RETURN_TO_LAUNCH = 20;
+  constexpr uint16_t MAVLINK_COMMAND_NAV_LAND = 21;
+  constexpr uint16_t MAVLINK_COMMAND_COMPONENT_ARM_DISARM = 400;
+  constexpr uint16_t MAVLINK_COMMAND_SET_RANGER_POWER = MAV_CMD_USER_2;
+  constexpr float MAVLINK_FORCE_ARM_DISARM = 21196.0f;
+  constexpr uint8_t LED_CONTROL_TARGET_SYSTEM = 0;
+  constexpr uint8_t LED_CONTROL_TARGET_COMPONENT = 0;
+  constexpr uint8_t LED_CONTROL_INSTANCE_SKYBRUSH = 42;
+  constexpr uint8_t LED_CONTROL_PATTERN_SKYBRUSH = 42;
+  constexpr uint8_t LED_CONTROL_CUSTOM_LEN_RGB = 6;
+
+  // Every complete MAVLink packet gets a transmit indication. LED_CONTROL
+  // packets replace yellow with the color carried by the command below.
+  starboundRangerTransmitColor = 0xFFFF00;
+  starboundRangerTransmitFlashUntil = millis() + 150;
+  devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+
+  const uint8_t payloadLen = frame[1];
+  const uint32_t msgId = (uint32_t)frame[7] | ((uint32_t)frame[8] << 8) | ((uint32_t)frame[9] << 16);
+  if (msgId == STARBOUND_MSG_ID_COMMAND_LONG && payloadLen >= 33 && frameLen >= 10U + payloadLen + 2U)
+  {
+    const uint16_t expectedCrc = starboundRangerMavlink2Crc(frame, payloadLen, STARBOUND_COMMAND_LONG_CRC_EXTRA);
+    const uint16_t receivedCrc = (uint16_t)frame[10 + payloadLen] | ((uint16_t)frame[11 + payloadLen] << 8);
+    if (expectedCrc == receivedCrc)
+    {
+      const uint8_t *payload = frame + 10;
+      const uint16_t command = (uint16_t)payload[28] | ((uint16_t)payload[29] << 8);
+      float armValue;
+      float forceValue;
+      memcpy(&armValue, payload, sizeof(armValue));
+      memcpy(&forceValue, payload + sizeof(float), sizeof(forceValue));
+
+      if (command == MAVLINK_COMMAND_SET_RANGER_POWER)
+      {
+        PowerLevels_e requestedPower;
+        const bool validPower = starboundRangerPowerFromMilliwatts(armValue, requestedPower);
+        if (validPower)
+        {
+          config.SetPower(requestedPower);
+          POWERMGNT::setPower(requestedPower);
+          config.Commit();
+          starboundRangerTransmitColor = 0xFFFFFF;
+          starboundRangerTransmitFlashUntil = millis() + 300;
+          devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+        }
+        starboundRangerSendCommandAck(
+          command,
+          validPower ? MAV_RESULT_ACCEPTED : MAV_RESULT_DENIED,
+          (int32_t)armValue,
+          frame[5],
+          frame[6]);
+        return true;
+      }
+
+      const bool isKillMotors = command == MAVLINK_COMMAND_COMPONENT_ARM_DISARM &&
+        armValue == 0.0f && forceValue == MAVLINK_FORCE_ARM_DISARM;
+      if (command == MAVLINK_COMMAND_NAV_RETURN_TO_LAUNCH ||
+          command == MAVLINK_COMMAND_NAV_LAND || isKillMotors)
+      {
+        starboundRangerEmergencyActive = true;
+        starboundRangerTransmitColor = 0xFF0000;
+        starboundRangerTransmitFlashUntil = millis() + 300;
+        devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+        return false;
+      }
+    }
+  }
+
+  if (msgId != STARBOUND_MSG_ID_LED_CONTROL || payloadLen < 11 || frameLen < 10U + payloadLen + 2U)
+  {
+    return false;
+  }
+
+  const uint16_t expectedCrc = starboundRangerMavlink2Crc(frame, payloadLen, STARBOUND_LED_CONTROL_CRC_EXTRA);
+  const uint16_t receivedCrc = (uint16_t)frame[10 + payloadLen] | ((uint16_t)frame[11 + payloadLen] << 8);
+  if (expectedCrc != receivedCrc)
+  {
+    return false;
+  }
+
+  const uint8_t *payload = frame + 10;
+  if (payload[0] != LED_CONTROL_TARGET_SYSTEM ||
+      payload[1] != LED_CONTROL_TARGET_COMPONENT ||
+      payload[2] != LED_CONTROL_INSTANCE_SKYBRUSH ||
+      payload[3] != LED_CONTROL_PATTERN_SKYBRUSH ||
+      payload[4] < LED_CONTROL_CUSTOM_LEN_RGB)
+  {
+    return false;
+  }
+
+  starboundRangerTransmitColor = ((uint32_t)payload[5] << 16) | ((uint32_t)payload[6] << 8) | payload[7];
+  starboundRangerTransmitFlashUntil = millis() + 150;
+  return false;
+}
+
+static void ICACHE_RAM_ATTR starboundRangerRemoveQueuedFrame(uint8_t offset)
+{
+  if (offset == 0)
+  {
+    starboundRangerQueueRead = (starboundRangerQueueRead + 1) % STARBOUND_RANGER_QUEUE_DEPTH;
+    --starboundRangerQueueCount;
+    return;
+  }
+  for (uint8_t i = offset; i + 1 < starboundRangerQueueCount; ++i)
+  {
+    const uint8_t destination = (starboundRangerQueueRead + i) % STARBOUND_RANGER_QUEUE_DEPTH;
+    const uint8_t source = (starboundRangerQueueRead + i + 1) % STARBOUND_RANGER_QUEUE_DEPTH;
+    starboundRangerQueue[destination] = starboundRangerQueue[source];
+  }
+  --starboundRangerQueueCount;
+  starboundRangerQueueWrite = (starboundRangerQueueRead + starboundRangerQueueCount) % STARBOUND_RANGER_QUEUE_DEPTH;
+}
+
+static void starboundRangerQueueMavlinkFrame(const uint8_t *frame, uint16_t frameLen, bool isRtcm)
+{
+  if (frameLen > STARBOUND_RANGER_MAX_MAVLINK_FRAME)
+  {
+    return;
+  }
+
+#if defined(PLATFORM_ESP32)
+  portENTER_CRITICAL(&starboundRangerQueueMux);
+#else
+  noInterrupts();
+#endif
+  if (starboundRangerQueueCount == STARBOUND_RANGER_QUEUE_DEPTH)
+  {
+    // The oldest correction is the least valuable frame; GCS traffic (param and
+    // stream requests) is only dropped if the queue holds no RTCM at all.
+    uint8_t dropOffset = 0;
+    for (uint8_t i = 0; i < starboundRangerQueueCount; ++i)
+    {
+      const uint8_t index = (starboundRangerQueueRead + i) % STARBOUND_RANGER_QUEUE_DEPTH;
+      if (starboundRangerQueue[index].isRtcm)
+      {
+        dropOffset = i;
+        break;
+      }
+    }
+    const uint8_t dropIndex = (starboundRangerQueueRead + dropOffset) % STARBOUND_RANGER_QUEUE_DEPTH;
+    if (starboundRangerQueue[dropIndex].isRtcm)
+      ++starboundRangerRtcmQueueDrops;
+    starboundRangerRemoveQueuedFrame(dropOffset);
+    ++starboundRangerQueueDrops;
+  }
+
+  StarboundRangerQueuedFrame &queued = starboundRangerQueue[starboundRangerQueueWrite];
+  memcpy(queued.data, frame, frameLen);
+  queued.size = frameLen;
+  queued.isRtcm = isRtcm;
+  starboundRangerQueueWrite = (starboundRangerQueueWrite + 1) % STARBOUND_RANGER_QUEUE_DEPTH;
+  ++starboundRangerQueueCount;
+#if defined(PLATFORM_ESP32)
+  portEXIT_CRITICAL(&starboundRangerQueueMux);
+#else
+  interrupts();
+#endif
+
+  ++starboundRangerMavlinkFrames;
+}
+
+// RTCM handling for the RF uplink. Mission Planner wraps each RTCM message in
+// one or more GPS_RTCM_DATA frames. The Ranger reassembles each message,
+// converts MSM7 observations (1077/1087/...) to the equivalent MSM4 message
+// (1074/1084/...), and re-wraps it. MSM4 carries everything RTK needs and is
+// about 40% smaller, so a four-constellation base fits inside the uplink every
+// second without reconfiguring the base. A byte budget remains as a safety net:
+// if an epoch would still exceed it, whole epochs are skipped rather than
+// sending partial ones.
+constexpr uint16_t STARBOUND_RTCM_FRAGMENT_LEN = MAVLINK_MSG_GPS_RTCM_DATA_FIELD_DATA_LEN;
+constexpr uint16_t STARBOUND_RTCM_MAX_LEN = 4 * STARBOUND_RTCM_FRAGMENT_LEN;
+static uint8_t starboundRangerRtcmBuf[STARBOUND_RTCM_MAX_LEN];
+static uint16_t starboundRangerRtcmBufLen = 0;
+static int8_t starboundRangerRtcmNextFragment = -1;
+static uint8_t starboundRangerRtcmInSequence = 0;
+static uint8_t starboundRangerRtcmOutSequence = 0;
+static uint8_t starboundRangerRtcmConverted[STARBOUND_RTCM_MAX_LEN];
+static volatile uint32_t starboundRangerRtcmConvertedCount = 0;
+
+static uint32_t starboundRtcmCrc24q(const uint8_t *data, uint16_t len)
+{
+  uint32_t crc = 0;
+  for (uint16_t i = 0; i < len; ++i)
+  {
+    crc ^= (uint32_t)data[i] << 16;
+    for (uint8_t b = 0; b < 8; ++b)
+    {
+      crc <<= 1;
+      if (crc & 0x1000000)
+        crc ^= 0x1864CFB;
+    }
+  }
+  return crc & 0xFFFFFF;
+}
+
+static uint32_t starboundGetBitsU(const uint8_t *buf, uint32_t pos, uint8_t len)
+{
+  uint32_t value = 0;
+  for (uint8_t i = 0; i < len; ++i, ++pos)
+    value = (value << 1) | ((buf[pos >> 3] >> (7 - (pos & 7))) & 1U);
+  return value;
+}
+
+static int32_t starboundGetBitsS(const uint8_t *buf, uint32_t pos, uint8_t len)
+{
+  const uint32_t value = starboundGetBitsU(buf, pos, len);
+  return (value & (1UL << (len - 1))) ? (int32_t)(value | (~0UL << len)) : (int32_t)value;
+}
+
+static void starboundSetBitsU(uint8_t *buf, uint32_t pos, uint8_t len, uint32_t value)
+{
+  for (int8_t i = len - 1; i >= 0; --i, ++pos)
+  {
+    const uint8_t mask = 0x80 >> (pos & 7);
+    if ((value >> i) & 1U)
+      buf[pos >> 3] |= mask;
+    else
+      buf[pos >> 3] &= ~mask;
+  }
+}
+
+static uint8_t starboundMsm7LockToMsm4(uint32_t i)
+{
+  // DF407 (MSM7 extended lock time indicator) -> minimum lock time in ms.
+  uint32_t ms;
+  if (i < 64) ms = i;
+  else if (i < 96) ms = 2 * i - 64;
+  else if (i < 128) ms = 4 * i - 256;
+  else if (i < 160) ms = 8 * i - 768;
+  else if (i < 192) ms = 16 * i - 2048;
+  else if (i < 224) ms = 32 * i - 5120;
+  else if (i < 256) ms = 64 * i - 12288;
+  else if (i < 288) ms = 128 * i - 28672;
+  else if (i < 320) ms = 256 * i - 65536;
+  else if (i < 352) ms = 512 * i - 147456;
+  else if (i < 384) ms = 1024 * i - 327680;
+  else if (i < 416) ms = 2048 * i - 720896;
+  else if (i < 448) ms = 4096 * i - 1572864;
+  else if (i < 480) ms = 8192 * i - 3407872;
+  else if (i < 512) ms = 16384 * i - 7340032;
+  else if (i < 544) ms = 32768 * i - 15728640;
+  else if (i < 576) ms = 65536 * i - 33554432;
+  else if (i < 608) ms = 131072 * i - 71303168;
+  else if (i < 640) ms = 262144 * i - 150994944;
+  else if (i < 672) ms = 524288 * i - 318767104;
+  else if (i < 704) ms = 1048576 * i - 671088640;
+  else ms = 67108864;
+  // DF402 (MSM4 lock time indicator): 0 below 32 ms, then one step per doubling.
+  if (ms < 32)
+    return 0;
+  uint8_t indicator = 1;
+  while (indicator < 15 && ms >= (32UL << indicator))
+    ++indicator;
+  return indicator;
+}
+
+// Converts one complete RTCM3 MSM7 frame (0xD3 header .. CRC) to MSM4.
+// Returns the output frame length, or 0 if the input could not be converted.
+static uint16_t starboundRtcmMsm7ToMsm4(const uint8_t *in, uint16_t inLen, uint8_t *out)
+{
+  const uint8_t *body = in + 3;
+  const uint32_t bodyBits = (uint32_t)(inLen - 6) * 8;
+  constexpr uint32_t HEADER_BITS = 169;
+  if (bodyBits < HEADER_BITS)
+    return 0;
+
+  uint8_t nSat = 0;
+  uint8_t nSig = 0;
+  for (uint8_t i = 0; i < 64; ++i)
+    nSat += starboundGetBitsU(body, 73 + i, 1);
+  for (uint8_t i = 0; i < 32; ++i)
+    nSig += starboundGetBitsU(body, 137 + i, 1);
+  const uint16_t cellMaskBits = (uint16_t)nSat * nSig;
+  if (nSat == 0 || nSig == 0 || cellMaskBits > 64 || bodyBits < HEADER_BITS + cellMaskBits)
+    return 0;
+  uint16_t nCell = 0;
+  for (uint16_t i = 0; i < cellMaskBits; ++i)
+    nCell += starboundGetBitsU(body, HEADER_BITS + i, 1);
+
+  const uint32_t satIn = HEADER_BITS + cellMaskBits;
+  const uint32_t sigIn = satIn + 36U * nSat;
+  if (bodyBits < sigIn + 80U * nCell)
+    return 0;
+
+  const uint32_t outBits = HEADER_BITS + cellMaskBits + 18U * nSat + 48U * nCell;
+  const uint16_t outBodyLen = (outBits + 7) / 8;
+  if (outBodyLen + 6U > STARBOUND_RTCM_MAX_LEN || outBodyLen > 1023)
+    return 0;
+
+  uint8_t *outBody = out + 3;
+  memset(outBody, 0, outBodyLen);
+  for (uint32_t pos = 0; pos < HEADER_BITS + cellMaskBits; pos += 8)
+  {
+    const uint8_t len = std::min<uint32_t>(8, HEADER_BITS + cellMaskBits - pos);
+    starboundSetBitsU(outBody, pos, len, starboundGetBitsU(body, pos, len));
+  }
+  starboundSetBitsU(outBody, 0, 12, starboundGetBitsU(body, 0, 12) - 3);
+
+  // Satellite data: rough range integer ms (DF397) and modulo 1 ms (DF398).
+  uint32_t outPos = HEADER_BITS + cellMaskBits;
+  for (uint8_t s = 0; s < nSat; ++s, outPos += 8)
+    starboundSetBitsU(outBody, outPos, 8, starboundGetBitsU(body, satIn + 8U * s, 8));
+  for (uint8_t s = 0; s < nSat; ++s, outPos += 10)
+    starboundSetBitsU(outBody, outPos, 10, starboundGetBitsU(body, satIn + 12U * nSat + 10U * s, 10));
+
+  // Signal data, reduced to MSM4 resolution. Invalid markers map to invalid.
+  const uint32_t prIn = sigIn;
+  const uint32_t phIn = prIn + 20U * nCell;
+  const uint32_t lockIn = phIn + 24U * nCell;
+  const uint32_t halfIn = lockIn + 10U * nCell;
+  const uint32_t cnrIn = halfIn + 1U * nCell;
+  for (uint16_t c = 0; c < nCell; ++c, outPos += 15)
+  {
+    const int32_t pr = starboundGetBitsS(body, prIn + 20U * c, 20);
+    int32_t pr4 = pr == -524288 ? -16384 : (pr + 16) >> 5;
+    if (pr != -524288)
+      pr4 = std::max<int32_t>(-16383, std::min<int32_t>(16383, pr4));
+    starboundSetBitsU(outBody, outPos, 15, (uint32_t)pr4 & 0x7FFF);
+  }
+  for (uint16_t c = 0; c < nCell; ++c, outPos += 22)
+  {
+    const int32_t ph = starboundGetBitsS(body, phIn + 24U * c, 24);
+    int32_t ph4 = ph == -8388608 ? -2097152 : (ph + 2) >> 2;
+    if (ph != -8388608)
+      ph4 = std::max<int32_t>(-2097151, std::min<int32_t>(2097151, ph4));
+    starboundSetBitsU(outBody, outPos, 22, (uint32_t)ph4 & 0x3FFFFF);
+  }
+  for (uint16_t c = 0; c < nCell; ++c, outPos += 4)
+    starboundSetBitsU(outBody, outPos, 4, starboundMsm7LockToMsm4(starboundGetBitsU(body, lockIn + 10U * c, 10)));
+  for (uint16_t c = 0; c < nCell; ++c, outPos += 1)
+    starboundSetBitsU(outBody, outPos, 1, starboundGetBitsU(body, halfIn + c, 1));
+  for (uint16_t c = 0; c < nCell; ++c, outPos += 6)
+  {
+    const uint32_t cnr = (starboundGetBitsU(body, cnrIn + 10U * c, 10) + 8) >> 4;
+    starboundSetBitsU(outBody, outPos, 6, std::min<uint32_t>(63, cnr));
+  }
+
+  out[0] = 0xD3;
+  out[1] = (outBodyLen >> 8) & 0x03;
+  out[2] = outBodyLen & 0xFF;
+  const uint32_t crc = starboundRtcmCrc24q(out, outBodyLen + 3);
+  out[outBodyLen + 3] = crc >> 16;
+  out[outBodyLen + 4] = crc >> 8;
+  out[outBodyLen + 5] = crc;
+  return outBodyLen + 6;
+}
+
+static bool starboundRangerAcceptRtcm(uint16_t rtcmType, bool moreMsmFollow, uint32_t bytes)
+{
+  constexpr uint32_t RTCM_BUDGET_BYTES_PER_SEC = 650;
+  constexpr uint32_t EPOCH_SLACK_MS = 300;
+  constexpr uint32_t EPOCH_TIMEOUT_MS = 950;
+  static bool inEpoch = false;
+  static bool epochAccepted = true;
+  static bool haveAcceptedEpoch = false;
+  static uint32_t lastMsmMs = 0;
+  static uint32_t epochStartMs = 0;
+  static uint32_t epochBytes = 0;
+
+  if (rtcmType < 1071 || rtcmType > 1137)
+    return true;
+
+  const uint32_t now = millis();
+  if (!inEpoch || now - lastMsmMs > EPOCH_TIMEOUT_MS)
+  {
+    const uint32_t requiredGapMs = epochBytes * 1000U / RTCM_BUDGET_BYTES_PER_SEC;
+    epochAccepted = !haveAcceptedEpoch || now - epochStartMs + EPOCH_SLACK_MS >= requiredGapMs;
+    if (epochAccepted)
+    {
+      ++starboundRangerEpochsSent;
+      haveAcceptedEpoch = true;
+      epochStartMs = now;
+      epochBytes = 0;
+    }
+    else
+    {
+      ++starboundRangerEpochsSkipped;
+    }
+  }
+  inEpoch = moreMsmFollow;
+  lastMsmMs = now;
+  if (epochAccepted)
+    epochBytes += bytes;
+  return epochAccepted;
+}
+
+
+static void starboundRangerForwardRtcm(const uint8_t *msg, uint16_t len, uint8_t sysId, uint8_t compId)
+{
+  ++starboundRangerRtcmIn;
+  uint16_t rtcmType = 0;
+  bool moreMsmFollow = false;
+  if (len >= 6 && msg[0] == 0xD3)
+  {
+    const uint16_t total = 6 + ((((uint16_t)msg[1] & 0x03) << 8) | msg[2]);
+    if (total <= len && starboundRtcmCrc24q(msg, total - 3) ==
+          (((uint32_t)msg[total - 3] << 16) | ((uint32_t)msg[total - 2] << 8) | msg[total - 1]))
+    {
+      len = total;
+      if (len >= 11)
+      {
+        rtcmType = ((uint16_t)msg[3] << 4) | (msg[4] >> 4);
+        moreMsmFollow = (msg[9] & 0x02) != 0;
+      }
+      if (rtcmType >= 1077 && rtcmType <= 1137 && (rtcmType % 10) == 7)
+      {
+        const uint16_t convertedLen = starboundRtcmMsm7ToMsm4(msg, len, starboundRangerRtcmConverted);
+        if (convertedLen > 0)
+        {
+          msg = starboundRangerRtcmConverted;
+          len = convertedLen;
+          rtcmType -= 3;
+          ++starboundRangerRtcmConvertedCount;
+        }
+      }
+    }
+  }
+  if (len == 0 || len > STARBOUND_RTCM_MAX_LEN)
+    return;
+
+  const bool fragmented = len > STARBOUND_RTCM_FRAGMENT_LEN;
+  const uint8_t fragments = fragmented ? (len / STARBOUND_RTCM_FRAGMENT_LEN) + 1 : 1;
+  if (fragments > 4)
+    return;
+  uint32_t wireBytes = 0;
+  for (uint8_t f = 0; f < fragments; ++f)
+  {
+    const uint16_t chunk = std::min<uint16_t>(STARBOUND_RTCM_FRAGMENT_LEN, len - f * STARBOUND_RTCM_FRAGMENT_LEN);
+    wireBytes += MAVLINK_NUM_NON_PAYLOAD_BYTES + 2 + chunk;
+  }
+  if (!starboundRangerAcceptRtcm(rtcmType, moreMsmFollow, wireBytes))
+  {
+    ++starboundRangerRtcmThinned;
+    return;
+  }
+
+  // ArduPilot completes a fragmented message on the first fragment shorter
+  // than 180 bytes, so an exact multiple of 180 gets an empty final fragment.
+  const uint8_t sequence = starboundRangerRtcmOutSequence++ & 0x1F;
+  for (uint8_t f = 0; f < fragments; ++f)
+  {
+    const uint16_t offset = f * STARBOUND_RTCM_FRAGMENT_LEN;
+    const uint16_t chunk = std::min<uint16_t>(STARBOUND_RTCM_FRAGMENT_LEN, len - offset);
+    uint8_t data[STARBOUND_RTCM_FRAGMENT_LEN]{};
+    memcpy(data, msg + offset, chunk);
+    const uint8_t flags = (fragmented ? 0x01 : 0x00) | (f << 1) | (sequence << 3);
+    mavlink_message_t out;
+    mavlink_msg_gps_rtcm_data_pack(sysId, compId, &out, flags, chunk, data);
+    uint8_t buffer[MAVLINK_MAX_PACKET_LEN];
+    const uint16_t frameLen = mavlink_msg_to_send_buffer(buffer, &out);
+    starboundRangerQueueMavlinkFrame(buffer, frameLen, true);
+  }
+}
+
+static void starboundRangerHandleRtcmFrame(const uint8_t *frame, uint8_t payloadLen)
+{
+  // MAVLink2 trims trailing zero bytes; restore them before parsing.
+  uint8_t payload[MAVLINK_MSG_ID_GPS_RTCM_DATA_LEN]{};
+  memcpy(payload, frame + 10, std::min<uint8_t>(payloadLen, sizeof(payload)));
+  const uint8_t flags = payload[0];
+  const uint8_t len = payload[1];
+  const uint8_t *data = payload + 2;
+  const uint8_t sysId = frame[5];
+  const uint8_t compId = frame[6];
+  if (len > STARBOUND_RTCM_FRAGMENT_LEN)
+    return;
+
+  if ((flags & 0x01) == 0)
+  {
+    starboundRangerRtcmNextFragment = -1;
+    starboundRangerForwardRtcm(data, len, sysId, compId);
+    return;
+  }
+
+  const uint8_t fragmentId = (flags >> 1) & 0x03;
+  const uint8_t sequence = (flags >> 3) & 0x1F;
+  if (fragmentId == 0)
+  {
+    starboundRangerRtcmBufLen = 0;
+    starboundRangerRtcmInSequence = sequence;
+    starboundRangerRtcmNextFragment = 0;
+  }
+  if (starboundRangerRtcmNextFragment != fragmentId || sequence != starboundRangerRtcmInSequence)
+  {
+    starboundRangerRtcmNextFragment = -1;
+    return;
+  }
+  memcpy(starboundRangerRtcmBuf + starboundRangerRtcmBufLen, data, len);
+  starboundRangerRtcmBufLen += len;
+  ++starboundRangerRtcmNextFragment;
+
+  // Completion comes from the RTCM length field, so a trailing empty fragment
+  // from the sender is not required.
+  bool complete = len < STARBOUND_RTCM_FRAGMENT_LEN || starboundRangerRtcmNextFragment == 4;
+  if (starboundRangerRtcmBufLen >= 3 && starboundRangerRtcmBuf[0] == 0xD3)
+  {
+    const uint16_t total = 6 + ((((uint16_t)starboundRangerRtcmBuf[1] & 0x03) << 8) | starboundRangerRtcmBuf[2]);
+    complete = complete || starboundRangerRtcmBufLen >= total;
+  }
+  if (complete)
+  {
+    starboundRangerRtcmNextFragment = -1;
+    starboundRangerForwardRtcm(starboundRangerRtcmBuf, starboundRangerRtcmBufLen, sysId, compId);
+  }
+}
+
+// Uplink MAVLink is chunked into <=64 byte blocks and sent through the stock
+// ExpressLRS StubbornSender, which resends each OTA packet until the RX acks it
+// in the downlink. Without acks a single lost packet corrupts a whole MAVLink
+// frame, and RTCM corrections never reassemble on the flight controller.
+static bool ICACHE_RAM_ATTR starboundRangerPackDataUl(OTA_Packet_s *otaPkt)
+{
+  if (!DataUlSender.IsActive())
+  {
+    if (starboundRangerActiveFrameSize > 0 &&
+        starboundRangerActiveFrameOffset >= starboundRangerActiveFrameSize)
+    {
+      starboundRangerActiveFrameSize = 0;
+    }
+
+    // "Enable Rx WiFi" is slotted in between whole MAVLink frames so it never
+    // clobbers an in-flight chunk or splits a frame on the receiver UART.
+    if (starboundRangerActiveFrameSize == 0 && starboundRangerRxWifiPending)
+    {
+      starboundRangerRxWifiPending = false;
+      starboundRangerActiveData[0] = MSP_ELRS_SET_RX_WIFI_MODE;
+      DataUlSender.SetDataToTransmit(starboundRangerActiveData, 1);
+    }
+    else if (starboundRangerActiveFrameSize == 0)
+    {
+#if defined(PLATFORM_ESP32)
+      portENTER_CRITICAL_ISR(&starboundRangerQueueMux);
+#else
+      noInterrupts();
+#endif
+      if (starboundRangerQueueCount > 0)
+      {
+        // RTCM first, but every 4th frame goes to queued GCS traffic so an RTCM
+        // stream near link capacity cannot starve Mission Planner requests.
+        static uint8_t consecutiveRtcm = 0;
+        int8_t firstRtcm = -1;
+        int8_t firstOther = -1;
+        for (uint8_t i = 0; i < starboundRangerQueueCount; ++i)
+        {
+          const uint8_t index = (starboundRangerQueueRead + i) % STARBOUND_RANGER_QUEUE_DEPTH;
+          if (starboundRangerQueue[index].isRtcm)
+          {
+            if (firstRtcm < 0)
+              firstRtcm = i;
+          }
+          else if (firstOther < 0)
+          {
+            firstOther = i;
+          }
+        }
+        uint8_t selectedOffset = 0;
+        if (firstRtcm >= 0 && (firstOther < 0 || consecutiveRtcm < 3))
+        {
+          selectedOffset = firstRtcm;
+          ++consecutiveRtcm;
+        }
+        else
+        {
+          selectedOffset = firstOther;
+          consecutiveRtcm = 0;
+        }
+        const uint8_t selectedIndex = (starboundRangerQueueRead + selectedOffset) % STARBOUND_RANGER_QUEUE_DEPTH;
+        const StarboundRangerQueuedFrame &queued = starboundRangerQueue[selectedIndex];
+        if (queued.isRtcm)
+        {
+          ++starboundRangerRtcmSent;
+          starboundRangerRtcmBytesSent += queued.size;
+        }
+        memcpy(starboundRangerActiveFrame, queued.data, queued.size);
+        starboundRangerActiveFrameSize = queued.size;
+        starboundRangerActiveFrameOffset = 0;
+        starboundRangerRemoveQueuedFrame(selectedOffset);
+      }
+#if defined(PLATFORM_ESP32)
+      portEXIT_CRITICAL_ISR(&starboundRangerQueueMux);
+#else
+      interrupts();
+#endif
+    }
+
+    if (starboundRangerActiveFrameSize > 0)
+    {
+      const uint16_t bytesRemaining = starboundRangerActiveFrameSize - starboundRangerActiveFrameOffset;
+      const uint8_t mavlinkBytesThisChunk = std::min(bytesRemaining, (uint16_t)CRSF_PAYLOAD_SIZE_MAX);
+      starboundRangerActiveData[0] = MSP_ELRS_MAVLINK_TLM;
+      starboundRangerActiveData[1] = mavlinkBytesThisChunk;
+      memcpy(starboundRangerActiveData + CRSF_FRAME_NOT_COUNTED_BYTES,
+             starboundRangerActiveFrame + starboundRangerActiveFrameOffset,
+             mavlinkBytesThisChunk);
+      starboundRangerActiveFrameOffset += mavlinkBytesThisChunk;
+      DataUlSender.SetDataToTransmit(starboundRangerActiveData,
+                                     mavlinkBytesThisChunk + CRSF_FRAME_NOT_COUNTED_BYTES);
+    }
+  }
+
+  if (!DataUlSender.IsActive())
+  {
+    return false;
+  }
+
+  if (OtaIsFullRes)
+  {
+    otaPkt->full.data_ul.packetType = PACKET_TYPE_DATA;
+    otaPkt->full.data_ul.stubbornAck = DataDlReceiver.GetCurrentConfirm();
+    otaPkt->full.data_ul.packageIndex = DataUlSender.GetCurrentPayload(
+      otaPkt->full.data_ul.payload, sizeof(otaPkt->full.data_ul.payload));
+  }
+  else
+  {
+    otaPkt->std.type = PACKET_TYPE_DATA;
+    otaPkt->std.data_ul.stubbornAck = DataDlReceiver.GetCurrentConfirm();
+    otaPkt->std.data_ul.packageIndex = DataUlSender.GetCurrentPayload(
+      otaPkt->std.data_ul.payload, sizeof(otaPkt->std.data_ul.payload));
+  }
+
+  return true;
+}
+
+static void starboundRangerObserveMavlink(const uint8_t *buffer, uint16_t bufferSize)
+{
+  constexpr uint8_t MAVLINK2_STX = 0xfd;
+  constexpr uint8_t MAVLINK2_IFLAG_SIGNED = 0x01;
+  constexpr uint32_t MAVLINK_INTERBYTE_TIMEOUT_US = 5000;
+  const uint32_t now = micros();
+  if (starboundRangerMavlinkFrameLen > 0 &&
+      (uint32_t)(now - starboundRangerMavlinkLastByteUs) > MAVLINK_INTERBYTE_TIMEOUT_US)
+  {
+    starboundRangerMavlinkFrameLen = 0;
+    ++starboundRangerParserResets;
+  }
+
+  starboundRangerUsbBytes += bufferSize;
+
+  for (uint16_t i = 0; i < bufferSize; ++i)
+  {
+    const uint8_t c = buffer[i];
+    if (starboundRangerMavlinkFrameLen == 0)
+    {
+      if (c != MAVLINK2_STX && c != MAVLINK_STX_MAVLINK1)
+      {
+        continue;
+      }
+      starboundRangerMavlinkFrame[starboundRangerMavlinkFrameLen++] = c;
+      continue;
+    }
+
+    if (starboundRangerMavlinkFrameLen >= sizeof(starboundRangerMavlinkFrame))
+    {
+      starboundRangerMavlinkFrameLen = 0;
+      continue;
+    }
+
+    starboundRangerMavlinkFrame[starboundRangerMavlinkFrameLen++] = c;
+    if (starboundRangerMavlinkFrameLen < 2)
+    {
+      continue;
+    }
+
+    const uint8_t payloadLen = starboundRangerMavlinkFrame[1];
+    const bool v2 = starboundRangerMavlinkFrame[0] == MAVLINK2_STX;
+    const uint16_t frameLen = (v2 ? 10U : 6U) + payloadLen + 2U +
+      ((v2 && starboundRangerMavlinkFrameLen > 2 && (starboundRangerMavlinkFrame[2] & MAVLINK2_IFLAG_SIGNED)) ? 13U : 0U);
+    if (frameLen > sizeof(starboundRangerMavlinkFrame))
+    {
+      starboundRangerMavlinkFrameLen = 0;
+      continue;
+    }
+    if (starboundRangerMavlinkFrameLen < frameLen)
+    {
+      continue;
+    }
+
+    // MAVLink1 commands (including remote OFF) still need to reach ArduPilot.
+    // The local inspection and RTCM conversion below operate on MAVLink2.
+    if (!v2)
+    {
+      starboundRangerQueueMavlinkFrame(starboundRangerMavlinkFrame, frameLen, false);
+      starboundRangerMavlinkFrameLen = 0;
+      continue;
+    }
+    const bool consumedLocally = starboundRangerInspectMavlinkFrame(starboundRangerMavlinkFrame, frameLen);
+    if (consumedLocally)
+    {
+      ++starboundRangerMavlinkFrames;
+    }
+    else
+    {
+      const uint32_t msgId = (uint32_t)starboundRangerMavlinkFrame[7] |
+        ((uint32_t)starboundRangerMavlinkFrame[8] << 8) |
+        ((uint32_t)starboundRangerMavlinkFrame[9] << 16);
+      // MAVLink2 trims trailing zero bytes, so short RTCM fragments arrive with
+      // payloadLen < MIN_LEN; the CRC is computed over the trimmed payload.
+      const bool isRtcm = msgId == MAVLINK_MSG_ID_GPS_RTCM_DATA &&
+        payloadLen > 0 && payloadLen <= MAVLINK_MSG_ID_GPS_RTCM_DATA_MIN_LEN &&
+        starboundRangerMavlink2Crc(starboundRangerMavlinkFrame, payloadLen,
+                                   MAVLINK_MSG_ID_GPS_RTCM_DATA_CRC) ==
+          ((uint16_t)starboundRangerMavlinkFrame[10 + payloadLen] |
+           ((uint16_t)starboundRangerMavlinkFrame[11 + payloadLen] << 8));
+      if (isRtcm)
+      {
+        starboundRangerHandleRtcmFrame(starboundRangerMavlinkFrame, payloadLen);
+      }
+      else
+      {
+        starboundRangerQueueMavlinkFrame(starboundRangerMavlinkFrame, frameLen, false);
+      }
+    }
+    starboundRangerMavlinkFrameLen = 0;
+  }
+  if (bufferSize > 0)
+  {
+    starboundRangerMavlinkLastByteUs = now;
+  }
+}
+
+// Tracks MAVLink frame boundaries in the raw downlink byte stream written to
+// USB so a local STATUSTEXT can be inserted without splitting a vehicle frame.
+// It also reads the autopilot HEARTBEAT so the Ranger knows the real vehicle
+// armed state (the handset's CH5 is usually a flight-mode switch on ArduPilot).
+static uint16_t starboundRangerDlRemaining = 0;
+static uint8_t starboundRangerDlHeader[17];
+static uint8_t starboundRangerDlHeaderLen = 0;
+static uint8_t starboundRangerDlHeaderNeeded = 0;
+static uint8_t starboundRangerVehicleSysId = 1;
+static volatile bool starboundRangerVehicleArmed = false;
+static volatile uint32_t starboundRangerLastHeartbeatMs = 0;
+static const char *volatile starboundRangerPendingNotice = nullptr;
+
+static void starboundRangerTrackDownlink(const uint8_t *data, uint8_t count)
+{
+  constexpr uint8_t HEARTBEAT_BASE_MODE_OFFSET = 6;
+  constexpr uint8_t MAV_MODE_FLAG_ARMED = 0x80;
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    const uint8_t c = data[i];
+    if (starboundRangerDlRemaining > 0)
+    {
+      --starboundRangerDlRemaining;
+      continue;
+    }
+    if (starboundRangerDlHeaderLen == 0)
+    {
+      if (c == 0xFE)
+        starboundRangerDlHeaderNeeded = 6;
+      else if (c == 0xFD)
+        starboundRangerDlHeaderNeeded = 10;
+      else
+        continue;
+    }
+    starboundRangerDlHeader[starboundRangerDlHeaderLen++] = c;
+    if (starboundRangerDlHeaderLen < starboundRangerDlHeaderNeeded)
+    {
+      continue;
+    }
+
+    const uint8_t *h = starboundRangerDlHeader;
+    const bool v2 = h[0] == 0xFD;
+    const uint8_t headerLen = v2 ? 10 : 6;
+    const uint16_t frameLen = headerLen + h[1] + 2U + ((v2 && (h[2] & 0x01)) ? 13U : 0U);
+    if (starboundRangerDlHeaderLen == headerLen)
+    {
+      // Capture up to base_mode so HEARTBEAT armed state can be read, but
+      // never beyond the end of a short frame.
+      const uint16_t wanted = headerLen + HEARTBEAT_BASE_MODE_OFFSET + 1U;
+      starboundRangerDlHeaderNeeded = wanted < frameLen ? wanted : frameLen;
+      if (starboundRangerDlHeaderLen < starboundRangerDlHeaderNeeded)
+      {
+        continue;
+      }
+    }
+
+    const uint8_t sysId = v2 ? h[5] : h[3];
+    const uint8_t compId = v2 ? h[6] : h[4];
+    const uint32_t msgId = v2 ? ((uint32_t)h[7] | ((uint32_t)h[8] << 8) | ((uint32_t)h[9] << 16)) : h[5];
+    starboundRangerDlRemaining = frameLen - starboundRangerDlHeaderLen;
+    starboundRangerDlHeaderLen = 0;
+
+    if (sysId != 0 && sysId != 255)
+    {
+      starboundRangerVehicleSysId = sysId;
+    }
+    // MAVLink2 may trim a zero base_mode, which then means disarmed.
+    if (msgId == MAVLINK_MSG_ID_HEARTBEAT && compId == MAV_COMP_ID_AUTOPILOT1 && sysId != 255)
+    {
+      const bool baseModePresent = h[1] > HEARTBEAT_BASE_MODE_OFFSET;
+      starboundRangerVehicleArmed = baseModePresent &&
+        (h[headerLen + HEARTBEAT_BASE_MODE_OFFSET] & MAV_MODE_FLAG_ARMED) != 0;
+      starboundRangerLastHeartbeatMs = millis();
+    }
+  }
+}
+
+static void starboundRangerSendStatusText(const char *text, uint8_t severity)
+{
+  mavlink_message_t msg;
+  mavlink_msg_statustext_pack(starboundRangerVehicleSysId, MAV_COMP_ID_TELEMETRY_RADIO, &msg,
+                              severity, text, 0, 0);
+  uint8_t buffer[MAVLINK_MAX_PACKET_LEN];
+  const uint16_t length = mavlink_msg_to_send_buffer(buffer, &msg);
+  TxUSB->write(buffer, length);
+}
+
+static void starboundRangerReportRtcm()
+{
+  static uint32_t lastReportMs = 0;
+  static uint32_t lastBytes = 0;
+  const uint32_t now = millis();
+  if (starboundRangerDlRemaining != 0 || starboundRangerDlHeaderLen != 0)
+  {
+    return;
+  }
+  const char *notice = starboundRangerPendingNotice;
+  if (notice != nullptr)
+  {
+    starboundRangerPendingNotice = nullptr;
+    starboundRangerSendStatusText(notice, MAV_SEVERITY_NOTICE);
+    return;
+  }
+  if (now - lastReportMs < 5000 || starboundRangerRtcmIn == 0)
+  {
+    return;
+  }
+  const uint32_t bytes = starboundRangerRtcmBytesSent;
+  const uint32_t rate = lastReportMs == 0 ? 0 : (bytes - lastBytes) * 1000U / (now - lastReportMs);
+  lastReportMs = now;
+  lastBytes = bytes;
+
+  char text[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN + 1]{};
+  snprintf(text, sizeof(text), "SBTX in%lu m4 %lu sk%lu qd%lu ep%lu/%lu q%u %luB/s",
+    (unsigned long)starboundRangerRtcmIn,
+    (unsigned long)starboundRangerRtcmConvertedCount,
+    (unsigned long)starboundRangerRtcmThinned,
+    (unsigned long)starboundRangerRtcmQueueDrops,
+    (unsigned long)starboundRangerEpochsSent,
+    (unsigned long)starboundRangerEpochsSkipped,
+    (unsigned)starboundRangerQueueCount,
+    (unsigned long)rate);
+  starboundRangerSendStatusText(text, MAV_SEVERITY_INFO);
+}
+
+#if defined(DEBUG_STARBOUND_RANGER)
+static void starboundRangerSendDiagnostics()
+{
+  extern volatile bool busyTransmitting;
+  static uint32_t lastReportMs = 0;
+  static uint32_t lastFrameCount = 0;
+  const uint32_t now = millis();
+  const uint32_t frameCount = starboundRangerMavlinkFrames;
+  if (frameCount == lastFrameCount && (uint32_t)(now - lastReportMs) < 1000U)
+  {
+    return;
+  }
+
+  lastFrameCount = frameCount;
+  lastReportMs = now;
+  TxUSB->printf(
+    "SBDBG ms=%lu usb=%lu frames=%lu queue=%u drops=%lu resets=%lu rf=%lu done=%lu busy=%u partial=%u color=%06lX rate=%u switch=%u freq=%lu iq=%u power=%u uid=%u,%u,%u,%u,%u,%u\r\n",
+    (unsigned long)now,
+    (unsigned long)starboundRangerUsbBytes,
+    (unsigned long)frameCount,
+    (unsigned)starboundRangerQueueCount,
+    (unsigned long)starboundRangerQueueDrops,
+    (unsigned long)starboundRangerParserResets,
+    (unsigned long)starboundRangerRfPackets,
+    (unsigned long)starboundRangerTxDone,
+    busyTransmitting ? 1U : 0U,
+    (unsigned)starboundRangerMavlinkFrameLen,
+    (unsigned long)(starboundRangerTransmitColor & 0xFFFFFF),
+    (unsigned)config.GetRate(),
+    (unsigned)config.GetSwitchMode(),
+    (unsigned long)Radio.currFreq,
+    Radio.IQinverted ? 1U : 0U,
+    (unsigned)config.GetPower(),
+    (unsigned)UID[0],
+    (unsigned)UID[1],
+    (unsigned)UID[2],
+    (unsigned)UID[3],
+    (unsigned)UID[4],
+    (unsigned)UID[5]);
+}
+#endif
+#endif
 
 LQCALC<100> LqTQly;
 
@@ -535,11 +1549,21 @@ void SetRFLinkRate(uint8_t index, bool force = false) // Set speed of RF link
 
 void ICACHE_RAM_ATTR SendRCdataToRF()
 {
+#if defined(STARBOUND_RANGER)
+  // Do not continue transmitting data packets if the handset has gone stale.
+#else
   // Do not send a stale channels packet to the RX if one has not been received from the handset
   // *Do* send data if a packet has never been received from handset and the timer is running
   // this is the case when bench testing and TXing without a handset
   bool dontSendChannelData = false;
+#endif
   uint32_t lastRcData = handset->GetRCdataLastRecv();
+#if defined(STARBOUND_RANGER)
+  if (!lastRcData || (uint32_t)(micros() - lastRcData) > 1000000U)
+  {
+    return;
+  }
+#else
   if (lastRcData && (micros() - lastRcData > 1000000))
   {
     // The tx is in Mavlink mode and without a valid crsf or RC input.  Do not send stale or fake zero packet RC!
@@ -553,6 +1577,7 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
       return;
     }
   }
+#endif
 
   busyTransmitting = true;
 
@@ -590,6 +1615,17 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
     {
       OtaPackAirportData(&otaPkt, &apInputBuffer);
     }
+#if defined(STARBOUND_RANGER)
+    else if (NextPacketIsDataUl && starboundRangerPackDataUl(&otaPkt))
+    {
+      NextPacketIsDataUl = false;
+    }
+    else
+    {
+      OtaPackChannelData(&otaPkt, ChannelData, DataDlReceiver.GetCurrentConfirm());
+      NextPacketIsDataUl = true;
+    }
+#else
     else if ((NextPacketIsDataUl && DataUlSender.IsActive()) || dontSendChannelData)
     {
       otaPkt.std.type = PACKET_TYPE_DATA;
@@ -626,6 +1662,7 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
 
       OtaPackChannelData(&otaPkt, ChannelData, DataDlReceiver.GetCurrentConfirm());
     }
+#endif
   }
 
   ///// Next, Calculate the CRC and put it into the buffer /////
@@ -664,6 +1701,9 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
   else
 #endif
   {
+#if defined(STARBOUND_RANGER)
+    ++starboundRangerRfPackets;
+#endif
     Radio.TXnb((uint8_t*)&otaPkt, false, (uint8_t*)&otaPkt, transmittingRadio);
   }
 }
@@ -752,6 +1792,18 @@ static void UARTconnected()
   webserverPreventAutoStart = true;
   rfModeLastChangedMS = millis(); // force syncspam on first packets
 
+#if defined(STARBOUND_RANGER)
+  config.SetRate(enumRatetoIndexSafe(RATE_LORA_2G4_333HZ_8CH));
+  config.SetLinkMode(TX_MAVLINK_MODE);
+  // Uplink data is ack-limited: one data packet per telemetry reply. 1:2 gives
+  // ~830 B/s uplink and ~1660 B/s downlink, with sticks at 83 Hz under load.
+  config.SetTlm(TLM_RATIO_1_2);
+  config.SetSwitchMode(smWideOr8ch);
+  config.SetModelMatch(false);
+  syncSpamCounter = syncSpamAmount;
+  syncSpamCounterAfterRateChange = syncSpamAmountAfterRateChange;
+  setConnectionState(disconnected);
+#else
   auto index = adjustPacketRateForBaud(config.GetRate());
   config.SetRate(index);
   if (connectionState == noCrossfire || connectionState < MODE_STATES)
@@ -761,6 +1813,7 @@ static void UARTconnected()
     // right behind it
     setConnectionState(awaitingModelId);
   }
+#endif
   // But start the timer to get OpenTX sync going and a ModelID update sent
   hwTimer::resume();
 }
@@ -863,6 +1916,12 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
 
   LbtCcaTimerStart();
   const bool packetSuccessful = ProcessDownlinkPacket(status);
+#if defined(STARBOUND_RANGER)
+  if (packetSuccessful)
+  {
+    starboundRangerRfReceiveUntil = millis() + 600U;
+  }
+#endif
   return packetSuccessful;
 }
 
@@ -872,6 +1931,11 @@ void ICACHE_RAM_ATTR TXdoneISR()
   {
     return; // Already finished transmission and do not call HandleFHSS() a second time, which may hop the frequency!
   }
+
+#if defined(STARBOUND_RANGER)
+  ++starboundRangerTxDone;
+  starboundRangerRfTransmitUntil = millis() + 600U;
+#endif
 
   if (connectionState != awaitingModelId)
   {
@@ -975,8 +2039,12 @@ void SetSyncSpam()
 
 static void SendRxWiFiOverMSP()
 {
+#if defined(STARBOUND_RANGER)
+  starboundRangerRxWifiPending = true;
+#else
   MSPDataPackage[0] = MSP_ELRS_SET_RX_WIFI_MODE;
   DataUlSender.SetDataToTransmit(MSPDataPackage, 1);
+#endif
 }
 
 static void CheckReadyToSend()
@@ -984,10 +2052,31 @@ static void CheckReadyToSend()
   if (RxWiFiReadyToSend)
   {
     RxWiFiReadyToSend = false;
+#if defined(STARBOUND_RANGER)
+    // CH5 is normally an ArduPilot flight-mode switch, so trust the vehicle's
+    // own HEARTBEAT armed flag when telemetry is flowing.
+    const bool haveHeartbeat = starboundRangerLastHeartbeatMs != 0 &&
+      (millis() - starboundRangerLastHeartbeatMs) < 3000;
+    const bool vehicleArmed = haveHeartbeat ? starboundRangerVehicleArmed : isArmed;
+    if (connectionState != connected)
+    {
+      starboundRangerPendingNotice = "SBTX RX WiFi: no link to RX";
+    }
+    else if (vehicleArmed)
+    {
+      starboundRangerPendingNotice = "SBTX RX WiFi: refused, vehicle armed";
+    }
+    else
+    {
+      starboundRangerPendingNotice = "SBTX RX WiFi: command sent";
+      SendRxWiFiOverMSP();
+    }
+#else
     if (!isArmed)
     {
       SendRxWiFiOverMSP();
     }
+#endif
   }
 }
 
@@ -1034,6 +2123,10 @@ void SendUIDOverMSP()
 
 static void EnterBindingMode()
 {
+#if defined(STARBOUND_RANGER)
+  return;
+#endif
+
   RemotePowerRadioGuard ownership;
   if (!ownership) return;
   if (InBindingMode)
@@ -1192,7 +2285,14 @@ static void discardWakeSerialInput()
 static void sendRemoteWakeBurst()
 {
   if (!remoteWakePending) return;
-  if (isArmed || InBindingMode ||
+  bool vehicleArmed = isArmed;
+#if defined(STARBOUND_RANGER)
+  // Use the same vehicle armed state as the Ranger's RX Wi-Fi guard. CH5 can
+  // be a flight-mode switch and must not override a recent armed heartbeat.
+  if (starboundRangerLastHeartbeatMs != 0 && millis() - starboundRangerLastHeartbeatMs < 3000)
+    vehicleArmed = starboundRangerVehicleArmed;
+#endif
+  if (vehicleArmed || InBindingMode ||
       (connectionState >= MODE_STATES && connectionState != noCrossfire) || GPIO_PIN_SCK == UNDEF_PIN) {
     remoteWakePending = false;
     return;
@@ -1222,6 +2322,24 @@ static void sendRemoteWakeBurst()
   uartInputBuffer.lock();
   uartInputBuffer.flush();
   uartInputBuffer.unlock();
+#if defined(STARBOUND_RANGER)
+  // The Ranger scheduler owns a separate uplink queue. Drop old commands and
+  // partial frames here too, so an old OFF cannot replay after remote wake.
+  portENTER_CRITICAL(&starboundRangerQueueMux);
+  starboundRangerQueueRead = 0;
+  starboundRangerQueueWrite = 0;
+  starboundRangerQueueCount = 0;
+  starboundRangerActiveFrameSize = 0;
+  starboundRangerActiveFrameOffset = 0;
+  starboundRangerRxWifiPending = false;
+  portEXIT_CRITICAL(&starboundRangerQueueMux);
+  starboundRangerMavlinkFrameLen = 0;
+  starboundRangerRtcmBufLen = 0;
+  starboundRangerRtcmNextFragment = -1;
+  starboundRangerDlRemaining = 0;
+  starboundRangerDlHeaderLen = 0;
+  starboundRangerDlHeaderNeeded = 0;
+#endif
   discardWakeSerialInput();
   const bool configured = Radio.WakeConfigure();
   RemotePower::Identity identity = {};
@@ -1292,6 +2410,19 @@ static void HandleUARTin()
   // USB serial input
   // If a mavlink packet is received on the USB input, automatically switch the link mode to and process as mavlink
   // Otherwise, USB serial data is processed as CRSF
+#if defined(STARBOUND_RANGER)
+  constexpr uint16_t STARBOUND_USB_READ_SIZE = 128;
+  const uint16_t size = std::min(STARBOUND_USB_READ_SIZE, (uint16_t)TxUSB->available());
+  if (size > 0)
+  {
+    uint8_t buf[STARBOUND_USB_READ_SIZE];
+    const uint16_t bytesRead = TxUSB->readBytes(buf, size);
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+    observeRemoteWake(buf, bytesRead, false);
+#endif
+    starboundRangerObserveMavlink(buf, bytesRead);
+  }
+#else
   auto size = std::min(uartInputBuffer.free(), (uint16_t)TxUSB->available());
   if (size > 0)
   {
@@ -1322,10 +2453,12 @@ static void HandleUARTin()
       crsfParser.processBytes(&usbConnector, buf, size);
     }
   }
+#endif
 
   // Backpack serial input
   // Backpack will not switch modes, but will process data as mavlink if the link mode is already set to mavlink
   // Backpack serial data is ALSO always processed as backpack MSP
+#if !defined(STARBOUND_RANGER)
   if (BackpackOrLogStrm != TxUSB && BackpackOrLogStrm->available())
   {
     auto size = std::min(uartInputBuffer.free(), (uint16_t)BackpackOrLogStrm->available());
@@ -1359,10 +2492,12 @@ static void HandleUARTin()
       ParseMSPData(buf, size);
     }
   }
+#endif
 
   if (config.GetLinkMode() == TX_MAVLINK_MODE)
   {
     // Use DataUlSender for MAVLINK uplink data
+#if !defined(STARBOUND_RANGER)
     uint8_t *nextPayload = 0;
     uint8_t nextPlayloadSize = 0;
     uint16_t count = uartInputBuffer.size();
@@ -1379,6 +2514,7 @@ static void HandleUARTin()
       nextPlayloadSize = count + CRSF_FRAME_NOT_COUNTED_BYTES;
       DataUlSender.SetDataToTransmit(nextPayload, nextPlayloadSize);
     }
+#endif
   }
 }
 
@@ -1488,6 +2624,9 @@ bool setupHardwareFromOptions()
     setConnectionState(hardwareUndefined);
     return false;
   }
+#if defined(STARBOUND_RANGER)
+  firmwareOptions.uart_baud = 460800;
+#endif
   return true;
 }
 
@@ -1584,6 +2723,21 @@ void setup()
     eeprom.Begin(); // Init the eeprom
     config.SetStorageProvider(&eeprom); // Pass pointer to the Config class for access to storage
     config.Load(); // Load the stored values from eeprom
+#if defined(STARBOUND_RANGER)
+    // Ignore a previously saved packet rate so both ends use the same air profile.
+    config.SetRate(enumRatetoIndexSafe(RATE_LORA_2G4_333HZ_8CH));
+    config.SetLinkMode(TX_MAVLINK_MODE);
+    config.SetTlm(TLM_RATIO_1_2);
+    config.SetSwitchMode(smWideOr8ch);
+    config.SetModelMatch(false);
+    if (config.GetPower() < POWERMGNT::getMinPower() ||
+        config.GetPower() > POWERMGNT::getMaxPower())
+    {
+      config.SetPower(POWERMGNT::getDefaultPower());
+    }
+    config.SetDynamicPower(0);
+    config.SetAntennaMode(TX_RADIO_MODE_ANT_1);
+#endif
 
     Radio.currFreq = FHSSgetInitialFreq(); //set frequency first or an error will occur!!!
     #if defined(RADIO_SX127X)
@@ -1620,7 +2774,11 @@ void setup()
 
       LbtCcaTimerStart();
       hwTimer::init(nullptr, timerCallback);
+#if defined(STARBOUND_RANGER)
+      UARTconnected();
+#else
       setConnectionState(noCrossfire);
+#endif
     }
   }
   else
@@ -1676,6 +2834,10 @@ void loop()
   sendRemoteWakeBurst();
 #endif
 
+#if defined(STARBOUND_RANGER) && defined(DEBUG_STARBOUND_RANGER)
+  starboundRangerSendDiagnostics();
+#endif
+
   if (connectionState > MODE_STATES)
   {
     return;
@@ -1683,8 +2845,10 @@ void loop()
 
   CheckReadyToSend();
   CheckConfigChangePending();
+#if !defined(STARBOUND_RANGER)
   DynamicPower_Update(now);
   VtxPitmodeSwitchUpdate();
+#endif
   checkSendLinkStatsToHandset(now);
 
   if (DataDlReceiver.HasFinishedData())
@@ -1698,6 +2862,10 @@ void loop()
           convert_mavlink_to_crsf_telem(CRSF_ADDRESS_RADIO_TRANSMITTER, CRSFinBuffer, count);
           // forward raw mavlink data to USB
           TxUSB->write(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count);
+#if defined(STARBOUND_RANGER)
+          starboundRangerTrackDownlink(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count);
+          starboundRangerReportRtcm();
+#endif
           // And to the backpack if we have one
           if (TxUSB != BackpackOrLogStrm)
           {
@@ -1730,8 +2898,10 @@ void loop()
       ExitBindingMode();
     }
   }
+#if !defined(STARBOUND_RANGER)
   else if (!DataUlSender.IsActive())
   {
     otaConnector.pumpSender();
   }
+#endif
 }

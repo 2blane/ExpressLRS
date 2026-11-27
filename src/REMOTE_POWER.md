@@ -26,7 +26,7 @@ The receiver must be bound (or have a configured fleet UID), have the Spectra pi
 3. Drive and hold GPIO0 LOW. Hold SX1281 reset and chip-select HIGH. Enter deep sleep with GPIO1 level-HIGH wake enabled.
 4. SX1281 listens for 1 second, sleeps for 10 seconds, and repeats autonomously. The ESP32 does not wake on a timer for healthy listening cycles. `SetRxDutyCycle` starts with the receive window; preamble detection can extend reception.
 5. RX-done or packet-error interrupts wake the ESP32. Its early boot path preserves GPIO0 LOW and reads the retained SX1281 FIFO **before any radio reset**. A matching remote-on packet enables GPIO0; bad packets rearm the radio and return to deep sleep.
-6. Normal ELRS setup resumes after a valid wake. Spectra retains its existing default of booting in Broadcast mode.
+6. Normal ELRS setup resumes after a valid wake. Spectra boots in 333 Hz Pilot mode; the existing mode command can select Broadcast mode.
 
 A true power-on starts HIGH. Software/watchdog resets while OFF recover the state from RTC/NVS and remain LOW. Any non-power-on reset with an unreadable/corrupt record fails closed. An inconsistent ON record on a deep-sleep wake also fails closed. If no valid record can be recovered, a power cycle is required; firmware never guesses ON. Radio configuration is checked by reading its firmware revision, packet type and payload length before arming the duty cycle. Hardware/configuration failures during off-mode recovery keep GPIO0 LOW and retry after 10 seconds. Firmware cannot guarantee pad voltage before the ESP32 boot code runs or during supply collapse; verify the board's reset behavior electrically.
 
@@ -47,7 +47,10 @@ Wake packet format: `SBPW`, version 1, action 1=ON / 2=ACK, six-byte UID, model 
 ```sh
 # From repository root; RX combined image is src/elrsCombined.bin (offset 0x0).
 bash src/build.sh
+# Build both full serial images in src/firmware/serial (both offset 0x0).
+bash src/build-serial.sh
 # RadioMaster Ranger default; optional argument selects another ESP32 TX board profile.
+# The default Ranger profile enables both STARBOUND_RANGER and STARBOUND_WAKE_TX.
 bash src/build-tx.sh
 # TX application image (use its normal ELRS updater):
 # src/.pio/build-wake-tx/Unified_ESP32_2400_TX_via_UART/firmware.bin
@@ -56,6 +59,7 @@ c++ -std=c++11 -Wno-address-of-packed-member -Isrc/include \
   -Isrc/.pio/libdeps/Unified_ESP32C3_2400_RX_via_UART/c_library_v2 \
   tests/remote_power_test.cpp -o /tmp/remote-power-test
 /tmp/remote-power-test
+python3 tests/ranger_forwarding_test.py
 ```
 
 Host tests cover reset policies, every single-bit corruption of ON/OFF records, the standard CRC check vector, wired-vs-RF authorization, sender/target checks, mode-command isolation, corrupted and fragmented MAVLink, packet integrity, directed addressing and fleet broadcast validation. Builds do not substitute for bench validation.
