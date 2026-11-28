@@ -1,3 +1,4 @@
+#include "remote_power.h"
 #include "targets.h"
 #include "common.h"
 #include "device.h"
@@ -50,6 +51,8 @@ static int event()
 
 static int timeout()
 {
+    RemotePowerRadioGuard ownership;
+    if (!ownership) return PDET_SAMPLE_PERIODMS;
     pdet_storage_t newPdetScaled = PDET_MV_SCALE(getADCReading(ADC_PA_PDET));
 
     uint8_t targetPowerDbm = POWERMGNT::getPowerIndBm();

@@ -35,6 +35,16 @@ public:
     void TXnb(uint8_t * data, bool sendGeminiBuffer, uint8_t * dataGemini, SX12XX_Radio_Number_t radioNumber);
     void RXnb();
 
+    // Dedicated fixed-frequency wake transport; normal ISR/timer must be stopped.
+    void WakeAttach(); // SPI only: preserve the packet and IRQ across MCU sleep
+    bool WakeConfigure();
+    bool WakeListenDutyCycle();
+    bool WakeRead(uint8_t *packet, uint8_t length);
+    bool WakeTransmit(const uint8_t *packet, uint8_t length);
+    void WakeListen();
+    void WakeDetach();
+    void WakeRestore();
+
     uint16_t GetIrqStatus(SX12XX_Radio_Number_t radioNumber);
     void ClearIrqStatus(uint16_t irqMask, SX12XX_Radio_Number_t radioNumber);
 

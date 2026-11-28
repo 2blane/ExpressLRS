@@ -1,6 +1,7 @@
 #include "targets.h"
 #include "common.h"
 #include "devLED.h"
+#include "remote_power.h"
 
 #if defined(TARGET_TX)
 #include "config.h"
@@ -272,6 +273,15 @@ static uint32_t starboundRangerStartupAt;
 static int starboundRangerStatusLED()
 {
     const uint32_t now = millis();
+    if (remotePowerWakeInProgress())
+    {
+        // The RGB task runs on the other core while the main loop sends the
+        // wake burst. Keep animating until radio ownership returns to ELRS.
+        static constexpr uint32_t wakeColors[] = {0x0000FF, 0x00FFFF, 0xFF00FF, 0xFFFFFF};
+        const uint32_t phase = now / 100U;
+        WS281BsetLED((phase & 1U) ? 0 : wakeColors[(phase / 2U) % 4U]);
+        return 20;
+    }
     const uint32_t startupElapsed = now - starboundRangerStartupAt;
     if (startupElapsed < 2000U)
     {

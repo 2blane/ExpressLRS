@@ -3,6 +3,7 @@
 #include "SX1280.h"
 #include "logging.h"
 #include "RFAMP_hal.h"
+#include "remote_power_protocol.h"
 #include <math.h>
 
 SX1280Hal hal;
@@ -728,4 +729,116 @@ void ICACHE_RAM_ATTR SX1280Driver::IsrCallback(SX12XX_Radio_Number_t radioNumber
         return;
     }
     instance->ClearIrqStatus(SX1280_IRQ_RADIO_ALL, irqClearRadio);
+}
+
+
+// Wake traffic deliberately bypasses the normal ELRS packet buffers (16 bytes),
+// callbacks, frequency hopping and the diagnostic IRQ routing used by Spectra.
+void SX1280Driver::WakeAttach()
+{
+    detachInterrupt(GPIO_PIN_DIO1);
+    if (GPIO_PIN_DIO1_2 != UNDEF_PIN) detachInterrupt(GPIO_PIN_DIO1_2);
+    hal.init(false);
+    RFAMP.init();
+}
+
+bool SX1280Driver::WakeConfigure()
+{
+    Config(SX1280_LORA_BW_0800, SX1280_LORA_SF7, SX1280_LORA_CR_4_5,
+           uint32_t(RemotePower::FrequencyHz / FREQ_STEP), 12, false, 16, 0, 0,
+           RadioBandMod::LORA_2G4);
+    // A completed wake packet must remain buffered in standby until MCU boot.
+    hal.WriteCommand(SX1280_RADIO_SET_AUTOFS, 0x00, SX12XX_Radio_All);
+    fallBackMode = SX1280_MODE_STDBY_RC;
+    uint8_t params[7] = {12, SX1280_LORA_PACKET_FIXED_LENGTH, 16,
+                        SX1280_LORA_CRC_ON, SX1280_LORA_IQ_NORMAL, 0, 0};
+    hal.WriteCommand(SX1280_RADIO_SET_PACKETPARAMS, params, sizeof(params), SX12XX_Radio_All);
+    hal.WriteCommand(SX1280_RADIO_SET_LONGPREAMBLE, 0x01, SX12XX_Radio_All);
+    SetDioIrqParams(SX1280_IRQ_RX_DONE | SX1280_IRQ_TX_DONE | SX1280_IRQ_CRC_ERROR |
+                   SX1280_IRQ_HEADER_ERROR | SX1280_IRQ_RX_TX_TIMEOUT,
+                   SX1280_IRQ_RX_DONE | SX1280_IRQ_CRC_ERROR | SX1280_IRQ_HEADER_ERROR);
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_All);
+    if (!hal.WaitOnBusy(SX12XX_Radio_1)) return false;
+    uint8_t type = 0xff;
+    hal.ReadCommand(SX1280_RADIO_GET_PACKETTYPE, &type, 1, SX12XX_Radio_1);
+    const uint16_t revision = (uint16_t(hal.ReadRegister(REG_LR_FIRMWARE_VERSION_MSB, SX12XX_Radio_1)) << 8) |
+                             hal.ReadRegister(REG_LR_FIRMWARE_VERSION_MSB + 1, SX12XX_Radio_1);
+    return revision != 0 && revision != 0xffff && type == SX1280_PACKET_TYPE_LORA &&
+           hal.ReadRegister(0x0901, SX12XX_Radio_1) == RemotePower::PacketSize;
+}
+
+bool SX1280Driver::WakeListenDutyCycle()
+{
+    SetMode(SX1280_MODE_STDBY_RC, SX12XX_Radio_All);
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_All);
+    RFAMP.RXenable();
+    // 4ms ticks: 250 ticks receive, 2500 ticks sleep. Starts in RX.
+    uint8_t duty[5] = {SX1280_RADIO_TICK_SIZE_4000_US, 0x00, 0xfa, 0x09, 0xc4};
+    if (!hal.WaitOnBusy(SX12XX_Radio_1)) return false;
+    hal.WriteCommand(SX1280_RADIO_SET_RXDUTYCYCLE, duty, sizeof(duty), SX12XX_Radio_1);
+    // No SPI commands after arming: NSS activity would disturb the autonomous cycle.
+    return hal.WaitOnBusy(SX12XX_Radio_1);
+}
+
+bool SX1280Driver::WakeRead(uint8_t *packet, uint8_t length)
+{
+    const uint16_t irq = GetIrqStatus(SX12XX_Radio_1);
+    if (!(irq & SX1280_IRQ_RX_DONE)) return false;
+    uint8_t status[2] = {};
+    hal.ReadCommand(SX1280_RADIO_GET_RXBUFFERSTATUS, status, sizeof(status), SX12XX_Radio_1);
+    // SX128x returns zero length for implicit-header LoRa. The configured
+    // length survives MCU sleep in register 0x901 (datasheet section 11.8.2).
+    const bool valid = !(irq & (SX1280_IRQ_CRC_ERROR | SX1280_IRQ_HEADER_ERROR)) &&
+                       hal.ReadRegister(0x0901, SX12XX_Radio_1) == length;
+    if (valid) hal.ReadBuffer(status[1], packet, length, SX12XX_Radio_1);
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_1);
+    return valid;
+}
+
+bool SX1280Driver::WakeTransmit(const uint8_t *packet, uint8_t length)
+{
+    SetMode(SX1280_MODE_STDBY_RC, SX12XX_Radio_All);
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_All);
+    CommitOutputPower();
+    RFAMP.TXenable(SX12XX_Radio_1);
+    hal.WriteBuffer(0, const_cast<uint8_t *>(packet), length, SX12XX_Radio_1);
+    SetMode(SX1280_MODE_TX, SX12XX_Radio_1);
+    const uint32_t started = millis();
+    bool sent = false;
+    while (millis() - started < 100) {
+        if (GetIrqStatus(SX12XX_Radio_1) & SX1280_IRQ_TX_DONE) { sent = true; break; }
+        delay(1);
+    }
+    SetMode(SX1280_MODE_STDBY_RC, SX12XX_Radio_All);
+    RFAMP.TXRXdisable();
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_All);
+    return sent;
+}
+
+void SX1280Driver::WakeListen()
+{
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_All);
+    RXnb();
+}
+
+void SX1280Driver::WakeDetach()
+{
+    SetMode(SX1280_MODE_STDBY_RC, SX12XX_Radio_All);
+    hal.WriteCommand(SX1280_RADIO_SET_LONGPREAMBLE, 0x00, SX12XX_Radio_All);
+    ClearIrqStatus(SX1280_IRQ_RADIO_ALL, SX12XX_Radio_All);
+    hal.end();
+    RFAMP.TXRXdisable();
+}
+
+void SX1280Driver::WakeRestore()
+{
+    WakeDetach();
+    hal.init();
+    hal.IsrCallback_1 = &SX1280Driver::IsrCallback_1;
+    hal.IsrCallback_2 = &SX1280Driver::IsrCallback_2;
+    // Preserve the existing calibrated TX power; Begin() would reset it behind
+    // POWERMGNT's cached CurrentPower value.
+    const bool autoFs = GPIO_PIN_NSS_2 == UNDEF_PIN;
+    hal.WriteCommand(SX1280_RADIO_SET_AUTOFS, autoFs ? 0x01 : 0x00, SX12XX_Radio_All);
+    fallBackMode = autoFs ? SX1280_MODE_FS : SX1280_MODE_STDBY_RC;
 }

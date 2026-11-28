@@ -1,3 +1,4 @@
+#include "remote_power.h"
 #include "device.h"
 
 #include "deferred.h"
@@ -943,6 +944,8 @@ static void startWiFi(unsigned long now)
   if (wifiStarted) {
     return;
   }
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return;
 
   if (connectionState < FAILURE_STATES) {
     hwTimer::stop();
@@ -1294,6 +1297,12 @@ static int event()
 
 static int timeout()
 {
+#if defined(TARGET_TX) && defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+  if (!wifiStarted && (connectionState == wifiUpdate || connectionState > FAILURE_STATES)) {
+    startWiFi(millis());
+    if (!wifiStarted) return 20;
+  }
+#endif
   if (wifiStarted)
   {
     HandleWebUpdate();

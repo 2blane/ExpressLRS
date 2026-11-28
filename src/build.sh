@@ -10,13 +10,16 @@ OUTPUT_FILE="${SCRIPT_DIR}/elrsCombined.bin"
 ESPTOOL_PY="${HOME}/.platformio/packages/tool-esptoolpy/esptool.py"
 PLATFORMIO_PYTHON="${HOME}/.platformio/penv/bin/python"
 PLATFORMIO="${HOME}/.platformio/penv/bin/platformio"
+UPLOAD_PORT=""
 
 usage() {
-  echo "Usage: $0"
+  echo "Usage: $0 [--upload SERIAL_PORT]"
   echo "Builds the Starbound Ranger Nano broadcast transmitter firmware."
 }
 
-if [[ $# -ne 0 ]]; then
+if [[ $# -eq 2 && "$1" == "--upload" ]]; then
+  UPLOAD_PORT="$2"
+elif [[ $# -ne 0 ]]; then
   usage
   exit 1
 fi
@@ -71,3 +74,9 @@ fi
 
 echo "Done. Combined image ready: ${OUTPUT_FILE}"
 echo "Flash offset: 0x0"
+
+if [[ -n "${UPLOAD_PORT}" ]]; then
+  PLATFORMIO_BUILD_FLAGS="-DSTARBOUND_RANGER ${PLATFORMIO_BUILD_FLAGS:-}" \
+    "${PLATFORMIO}" run -c "${TMP_CONF}" -e "${ENV_NAME}" \
+      -t upload --upload-port "${UPLOAD_PORT}"
+fi

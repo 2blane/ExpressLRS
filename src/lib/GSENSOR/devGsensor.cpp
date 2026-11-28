@@ -1,3 +1,4 @@
+#include "remote_power.h"
 #include "targets.h"
 #include "common.h"
 
@@ -36,6 +37,8 @@ static int start()
 
 static int timeout()
 {
+    RemotePowerRadioGuard ownership;
+    if (!ownership) return 20;
     static unsigned long lastIdleCheckMs = 0;
     unsigned long now = millis();
     if (now - lastIdleCheckMs > GSENSOR_SYSTEM_IDLE_INTERVAL)

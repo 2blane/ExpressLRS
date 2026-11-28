@@ -32,6 +32,34 @@ void sendMAVLinkTelemetryToBackpack(uint8_t *) {}
 #include "CRSFParser.h"
 #include "CRSFRouter.h"
 #include "MAVLink.h"
+#include "remote_power.h"
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+#include "remote_power_mavlink.h"
+#if defined(PLATFORM_ESP32)
+#include <esp_task_wdt.h>
+#endif
+static volatile bool remoteWakeActive = false;
+bool remotePowerWakeInProgress() { return remoteWakeActive; }
+static bool remoteWakePending = false;
+static uint8_t remoteWakeSystem = 0;
+static void queueRemoteWake(uint8_t system);
+static portMUX_TYPE remoteRadioMutex = portMUX_INITIALIZER_UNLOCKED;
+static bool remoteRadioOwned = false;
+bool remotePowerTryRadioLock()
+{
+  portENTER_CRITICAL(&remoteRadioMutex);
+  const bool acquired = !remoteRadioOwned;
+  if (acquired) remoteRadioOwned = true;
+  portEXIT_CRITICAL(&remoteRadioMutex);
+  return acquired;
+}
+void remotePowerUnlockRadio()
+{
+  portENTER_CRITICAL(&remoteRadioMutex);
+  remoteRadioOwned = false;
+  portEXIT_CRITICAL(&remoteRadioMutex);
+}
+#endif
 #include "TXModuleEndpoint.h"
 #include "TXOTAConnector.h"
 #include "TXUSBConnector.h"
@@ -210,6 +238,19 @@ static bool starboundRangerInspectMavlinkFrame(const uint8_t *frame, uint16_t fr
 
   const uint8_t payloadLen = frame[1];
   const uint32_t msgId = (uint32_t)frame[7] | ((uint32_t)frame[8] << 8) | ((uint32_t)frame[9] << 16);
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+  if (msgId == STARBOUND_MSG_ID_COMMAND_LONG && frameLen >= 10U + payloadLen + 2U)
+  {
+    const uint16_t expected = starboundRangerMavlink2Crc(frame, payloadLen, STARBOUND_COMMAND_LONG_CRC_EXTRA);
+    const uint16_t received = uint16_t(frame[10 + payloadLen]) | (uint16_t(frame[11 + payloadLen]) << 8);
+    uint8_t system;
+    if (expected == received && RemotePower::wakeLongPayload(frame + 10, payloadLen, system))
+    {
+      queueRemoteWake(system);
+      return true; // ON belongs to the wake transport, not a single ELRS packet.
+    }
+  }
+#endif
   if (msgId == STARBOUND_MSG_ID_COMMAND_LONG && payloadLen >= 33 && frameLen >= 10U + payloadLen + 2U)
   {
     const uint16_t expectedCrc = starboundRangerMavlink2Crc(frame, payloadLen, STARBOUND_COMMAND_LONG_CRC_EXTRA);
@@ -503,7 +544,7 @@ static void starboundRangerSendDiagnostics()
   lastFrameCount = frameCount;
   lastReportMs = now;
   TxUSB->printf(
-    "SBDBG ms=%lu usb=%lu frames=%lu queue=%u drops=%lu resets=%lu rf=%lu done=%lu busy=%u partial=%u color=%06lX rate=%u switch=%u freq=%lu iq=%u power=%u uid=%u,%u,%u,%u,%u,%u\r\n",
+    "SBDBG ms=%lu usb=%lu frames=%lu queue=%u drops=%lu resets=%lu rf=%lu done=%lu busy=%u partial=%u color=%06lX rate=%u switch=%u freq=%lu iq=%u power=%u uid=%u,%u,%u,%u,%u,%u wakefw=4\r\n",
     (unsigned long)now,
     (unsigned long)starboundRangerUsbBytes,
     (unsigned long)frameCount,
@@ -882,7 +923,7 @@ uint8_t adjustSwitchModeForAirRate(OtaSwitchMode_e eSwitchMode, uint8_t packetSi
     return eSwitchMode;
 }
 
-void SetRFLinkRate(uint8_t index) // Set speed of RF link
+void SetRFLinkRate(uint8_t index, bool force = false) // Set speed of RF link
 {
   expresslrs_mod_settings_s *const ModParams = get_elrs_airRateConfig(index);
   expresslrs_rf_pref_params_s *const RFperf = get_elrs_RFperfParams(index);
@@ -898,7 +939,7 @@ void SetRFLinkRate(uint8_t index) // Set speed of RF link
   }
 #endif
 
-  if ((ModParams == ExpressLRS_currAirRate_Modparams)
+  if (!force && (ModParams == ExpressLRS_currAirRate_Modparams)
     && (RFperf == ExpressLRS_currAirRate_RFperfParams)
     && (subGHz || invertIQ == Radio.IQinverted)
     && (OtaSwitchModeCurrent == newSwitchMode)
@@ -1132,6 +1173,9 @@ void ICACHE_RAM_ATTR nonceAdvance()
  */
 void ICACHE_RAM_ATTR timerCallback()
 {
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+  if (remoteWakeActive) return;
+#endif
   /* If we are busy writing to EEPROM (committing config changes) then we just advance the nonces, i.e. no SPI traffic */
   if (commitInProgress)
   {
@@ -1464,6 +1508,8 @@ void OnPowerGetCalibration(mspPacket_t *packet)
 
 void OnPowerSetCalibration(mspPacket_t *packet)
 {
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return;
   uint8_t index = packet->readByte();
   int8_t value = packet->readByte();
 
@@ -1494,6 +1540,8 @@ void SendUIDOverMSP()
 
 static void EnterBindingMode()
 {
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return;
 #if defined(STARBOUND_RANGER)
   return;
 #endif
@@ -1622,6 +1670,177 @@ static void HandleUARTout()
   }
 }
 
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+static RemotePower::WakeCommandParser remoteWakeParser[2];
+static void reportRemoteWake(const char *state, uint32_t sent = 0, uint32_t failed = 0)
+{
+#if defined(STARBOUND_RANGER)
+  TxUSB->printf("SBWAKE state=%s command=246 param1=127 target=%u sent=%lu failed=%lu\r\n",
+                state, (unsigned)remoteWakeSystem, (unsigned long)sent, (unsigned long)failed);
+#endif
+}
+static void queueRemoteWake(uint8_t system)
+{
+  if (remoteWakePending && remoteWakeSystem == system) return;
+  remoteWakeSystem = system;
+  remoteWakePending = true;
+  reportRemoteWake("received");
+}
+static void observeRemoteWake(const uint8_t *bytes, size_t size, bool backpack)
+{
+  // Independent state for USB and backpack, and independent of telemetry's
+  // MAVLINK_COMM_0 parser. Commands may span any number of serial reads.
+  const unsigned port = backpack ? 1 : 0;
+  for (size_t i = 0; i < size; ++i) {
+    uint8_t system;
+    if (remoteWakeParser[port].feed(bytes[i], system)) {
+      queueRemoteWake(system);
+    }
+  }
+}
+
+static void discardWakeSerialInput()
+{
+  // Wake owns the radio, so incoming normal-link traffic cannot be delivered.
+  // Drain bounded chunks instead of replaying queued OFF/RC frames after boot.
+  // The host must resend commands issued during this dedicated wake interval.
+  Stream *ports[] = {TxUSB, BackpackOrLogStrm};
+  for (unsigned port = 0; port < 2; ++port) {
+    if (port == 1 && ports[1] == ports[0]) continue;
+    for (unsigned budget = 256; budget && ports[port]->available() > 0; --budget)
+      ports[port]->read();
+  }
+}
+
+static void sendRemoteWakeBurst()
+{
+  if (!remoteWakePending) return;
+  if (isArmed || InBindingMode ||
+      (connectionState >= MODE_STATES && connectionState != noCrossfire) || GPIO_PIN_SCK == UNDEF_PIN) {
+    reportRemoteWake(isArmed ? "blocked_armed" : InBindingMode ? "blocked_binding" :
+                     GPIO_PIN_SCK == UNDEF_PIN ? "blocked_hardware" : "blocked_mode");
+    remoteWakePending = false;
+    return;
+  }
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return; // Retry next loop after a short PA-calibration operation.
+  remoteWakePending = false;
+  // Another core may have entered Wi-Fi/BLE while we were acquiring ownership.
+  if (connectionState >= MODE_STATES && connectionState != noCrossfire) {
+    reportRemoteWake("blocked_mode");
+    return;
+  }
+  if (connectionState == noCrossfire) {
+    // This parser has already validated a complete ON command. Do not depend
+    // on the unrelated telemetry/autodetect parser to start a standalone TX.
+    config.SetLinkMode(TX_MAVLINK_MODE);
+    UARTconnected();
+  }
+  remoteWakeActive = true;
+  devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+  const bool resumeTimer = hwTimer::running;
+  hwTimer::stop();
+  // Finish any in-flight ELRS packet before taking ownership of SPI and IRQs.
+  delay(20);
+  Radio.WakeAttach();
+  // The receiver rebooted during deep sleep. No partial transfer or pending
+  // shutdown command from the old link may survive into the restored link.
+  DataUlSender.ResetState();
+  DataDlReceiver.ResetState();
+  otaConnector.resetOutputQueue();
+  uartInputBuffer.lock();
+  uartInputBuffer.flush();
+  uartInputBuffer.unlock();
+#if defined(STARBOUND_RANGER)
+  // Broadcast has its own queue and partial packet outside StubbornSender.
+  // Never replay an old OFF or a partial frame after the drone wakes.
+  portENTER_CRITICAL(&starboundRangerQueueMux);
+  starboundRangerQueueRead = 0;
+  starboundRangerQueueWrite = 0;
+  starboundRangerQueueCount = 0;
+  starboundRangerActiveDataSize = 0;
+  starboundRangerActiveDataOffset = 0;
+  starboundRangerActivePackage = 1;
+  starboundRangerActiveFinalBlank = false;
+  portEXIT_CRITICAL(&starboundRangerQueueMux);
+  starboundRangerMavlinkFrameLen = 0;
+#endif
+  discardWakeSerialInput();
+  const bool configured = Radio.WakeConfigure();
+  reportRemoteWake(configured ? "started" : "radio_setup_failed");
+  RemotePower::Identity identity = {};
+  memcpy(identity.uid, UID, sizeof(identity.uid));
+  identity.model = remoteWakeSystem == 0 ? 255 : crsfTransmitter.modelId;
+  identity.system = remoteWakeSystem;
+  uint8_t packet[RemotePower::PacketSize];
+  RemotePower::encode(packet, identity, RemotePower::Wake);
+  const uint32_t started = millis();
+  uint32_t lastProgress = started;
+  uint32_t sent = 0;
+  uint32_t failed = 0;
+  bool acknowledged = false;
+  while (configured && connectionState < MODE_STATES && millis() - started < RemotePower::BurstMs) {
+#if defined(PLATFORM_ESP32)
+    extern bool loopTaskWDTEnabled;
+    if (loopTaskWDTEnabled) esp_task_wdt_reset();
+#endif
+    Radio.WakeListen();
+    LbtCcaTimerStart();
+    delay(2);
+    if (LbtChannelIsClear(SX12XX_Radio_1) != SX12XX_Radio_NONE) {
+#if defined(STARBOUND_RANGER)
+      ++starboundRangerRfPackets;
+#endif
+      if (Radio.WakeTransmit(packet, sizeof(packet))) {
+        ++sent;
+#if defined(STARBOUND_RANGER)
+        ++starboundRangerTxDone;
+#endif
+      } else {
+        ++failed;
+      }
+    }
+    Radio.WakeListen();
+    const uint32_t listenStarted = millis();
+    while (millis() - listenStarted < 50) {
+      discardWakeSerialInput();
+      uint8_t reply[RemotePower::PacketSize];
+      if (Radio.WakeRead(reply, sizeof(reply)) &&
+          RemotePower::valid(reply, sizeof(reply), identity, RemotePower::Ack))
+        acknowledged = true;
+      delay(1);
+    }
+    // Broadcast always runs the full burst: one awake drone says nothing
+    // about the other drones' independent ten-second sleep phases.
+    if (remoteWakeSystem != 0 && acknowledged) break;
+    if (millis() - lastProgress >= 1000U) {
+      lastProgress = millis();
+      reportRemoteWake("sending", sent, failed);
+#if defined(STARBOUND_RANGER)
+      starboundRangerSendDiagnostics();
+#endif
+    }
+  }
+  discardWakeSerialInput();
+  remoteWakeParser[0].reset();
+  remoteWakeParser[1].reset();
+  Radio.WakeRestore();
+  busyTransmitting = false;
+  TelemetryRcvPhase = ttrpTransmitting;
+  const bool restoreLink = connectionState < MODE_STATES;
+  if (restoreLink) {
+    SetRFLinkRate(config.GetRate(), true);
+    syncSpamCounter = syncSpamAmount;
+    LbtCcaTimerStart();
+  }
+  remoteWakeActive = false;
+  devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+  if (restoreLink && resumeTimer) hwTimer::resume();
+  reportRemoteWake(!configured ? "radio_setup_failed" : !restoreLink ? "cancelled" :
+                   sent == 0 ? "no_packets_sent" : acknowledged ? "acknowledged" : "burst_complete", sent, failed);
+}
+#endif
+
 static void HandleUARTin()
 {
   if (firmwareOptions.is_airport)
@@ -1648,6 +1867,9 @@ static void HandleUARTin()
   {
     uint8_t buf[STARBOUND_USB_READ_SIZE];
     const uint16_t bytesRead = TxUSB->readBytes(buf, size);
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+    observeRemoteWake(buf, bytesRead, false);
+#endif
     starboundRangerObserveMavlink(buf, bytesRead);
   }
 #else
@@ -1876,6 +2098,8 @@ static void setupBindingFromConfig()
 
 static void cyclePower()
 {
+  RemotePowerRadioGuard ownership;
+  if (!ownership) return;
   // Only change power if we are running normally
   if (connectionState < MODE_STATES)
   {
@@ -2058,6 +2282,9 @@ void loop()
   executeDeferredFunction(micros());
 
   HandleUARTin();
+#if defined(STARBOUND_WAKE_TX) && defined(RADIO_SX128X)
+  sendRemoteWakeBurst();
+#endif
 
 #if defined(STARBOUND_RANGER)
   starboundRangerSendDiagnostics();
