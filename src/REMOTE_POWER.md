@@ -61,3 +61,8 @@ LOW; valid ON sets HIGH and restores the existing receiver mode. Also scope
 GPIO0 during reset recovery and measure current/UART leakage while OFF.
 
 The ESP32 uses the documented [C3 deep-sleep GPIO wake API](https://docs.espressif.com/projects/esp-idf/en/v4.4.6/esp32c3/api-reference/system/sleep_modes.html).
+
+SPI reinitialization closes the MCU bus before reconfiguring its pins, ensuring
+hardware chip-select is reattached when entering wake listening. It does not
+reset the SX1281 or discard its retained packet. Use this updated receiver
+alongside Ranger wake revision 4.

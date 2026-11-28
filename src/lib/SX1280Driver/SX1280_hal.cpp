@@ -45,6 +45,14 @@ void SX1280Hal::init(bool attachIrqs)
 {
     DBGLN("Hal Init");
 
+#if defined(PLATFORM_ESP32)
+    // Re-entering from normal ELRS must clear SPIClass's bus/HW-CS cache.
+    // pinMode(NSS, OUTPUT) below returns NSS to GPIO control; begin() and
+    // setHwCs(true) otherwise skip reattaching an already-open SPI peripheral.
+    // This only restarts the MCU SPI bus; the radio FIFO/configuration survive.
+    SPIEx.end();
+#endif
+
     if (GPIO_PIN_BUSY != UNDEF_PIN)
     {
         pinMode(GPIO_PIN_BUSY, INPUT);
