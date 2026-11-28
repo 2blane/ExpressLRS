@@ -1,3 +1,4 @@
+#include "remote_power.h"
 #include "CRSFRouter.h"
 #include "LowPassFilter.h"
 #include "rxtx_common.h"
@@ -2241,7 +2242,14 @@ void resetConfigAndReboot()
 
 void setup()
 {
-    if (!options_init())
+#if defined(STARBOUND_RECEIVER) && defined(PLATFORM_ESP32_C3) && defined(RADIO_SX128X)
+    remotePowerEarlyInit();
+#endif
+    const bool hardwareReady = options_init();
+#if defined(STARBOUND_RECEIVER) && defined(PLATFORM_ESP32_C3) && defined(RADIO_SX128X)
+    remotePowerResume(hardwareReady);
+#endif
+    if (!hardwareReady)
     {
         // In the failure case we set the logging to the null logger so nothing crashes
         // if it decides to log something
@@ -2360,6 +2368,9 @@ void loop()
 
     // read and process any data from serial ports, send any queued non-RC data
     handleSerialIO();
+#if defined(STARBOUND_RECEIVER) && defined(PLATFORM_ESP32_C3) && defined(RADIO_SX128X)
+    remotePowerUpdate();
+#endif
 
     checkRebootTime(now);
 

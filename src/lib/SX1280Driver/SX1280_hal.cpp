@@ -41,7 +41,7 @@ void SX1280Hal::end()
     IsrCallback_2 = nullptr; // remove callbacks
 }
 
-void SX1280Hal::init()
+void SX1280Hal::init(bool attachIrqs)
 {
     DBGLN("Hal Init");
 
@@ -83,6 +83,8 @@ void SX1280Hal::init()
     SPIEx.setDataMode(SPI_MODE0);
     SPIEx.setFrequency(17500000);
 #endif
+
+    if (!attachIrqs) return;
 
     //attachInterrupt(digitalPinToInterrupt(GPIO_PIN_BUSY), this->busyISR, CHANGE); //not used atm
     attachInterrupt(digitalPinToInterrupt(GPIO_PIN_DIO1), this->dioISR_1, RISING);

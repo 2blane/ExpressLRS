@@ -8,6 +8,8 @@
 #include "config.h"
 #include "device.h"
 #include "MAVLink.h"
+#include "remote_power.h"
+#include "remote_power_mavlink.h"
 
 #define MAVLINK_RC_PACKET_INTERVAL 10
 
@@ -181,6 +183,15 @@ void SerialMavlink::processBytes(uint8_t *bytes, u_int16_t size)
             {
                 target_system_id = msg.sysid;
                 target_system_learned = true;
+            }
+#endif
+#if defined(PLATFORM_ESP32_C3) && defined(RADIO_SX128X)
+            // Only the wired STM32 parser can authorize local shutdown.
+            // RF frames are forwarded separately and never enter this path.
+            if (RemotePower::offCommand(msg, RemotePower::Input::FlightController,
+                                        target_system_id, target_system_learned))
+            {
+                handledModeCommand |= remotePowerRequestOff(target_system_id);
             }
 #endif
             handledModeCommand |= processStarboundModeCommand(msg);
