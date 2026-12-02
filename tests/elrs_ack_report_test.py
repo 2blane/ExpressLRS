@@ -1,6 +1,10 @@
 """Test the production ELRSACK reporter and its MAVLink STATUSTEXT output."""
 from pathlib import Path
-import subprocess,tempfile
+import subprocess,tempfile,argparse
+args = argparse.ArgumentParser()
+args.add_argument('--mobile-rtk', type=Path)
+args.add_argument('--dart', default='dart')
+options = args.parse_args()
 root=Path(__file__).resolve().parents[1];s=(root/'src/src/tx_main.cpp').read_text()
 a=s.index('static void starboundRangerSendStatusText');b=s.index('static void starboundRangerReportRtcm',a)
 code=r'''
@@ -29,7 +33,8 @@ static Frame starboundRangerQueue[24]={{200},{150}};
 static unsigned starboundRangerQueueCount=2,starboundRangerQueueRead=0;
 static void noInterrupts(){} static void interrupts(){}
 static std::vector<std::vector<uint8_t>> flows;
-struct USB{std::vector<std::vector<uint8_t>> packets;void write(const uint8_t*p,unsigned n){const char *tag="ELRSFLOW:";
+static std::vector<uint8_t> wireOutput;
+struct USB{std::vector<std::vector<uint8_t>> packets;void write(const uint8_t*p,unsigned n){wireOutput.insert(wireOutput.end(),p,p+n);const char *tag="ELRSFLOW:";
  if(std::search(p,p+n,tag,tag+9)!=p+n)flows.emplace_back(p,p+n);
  else packets.emplace_back(p,p+n);}}usb;
 static USB *TxUSB=&usb;
@@ -91,11 +96,51 @@ int main(){
  assert(std::string(ft.text)=="ELRSFLOW:pending=0");
  const auto disconnectedFlows=flows.size();connectionState=0;nowMs+=1000;
  starboundRangerReportUplinkAck();assert(flows.size()==disconnectedFlows);
+ fwrite(wireOutput.data(),1,wireOutput.size(),stdout);
 
 }
 '''
 with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.cpp').write_text(code)
  subprocess.run(['c++','-std=c++11','-Wno-address-of-packed-member','-fsanitize=address,undefined','-I'+str(root/'src/.pio/libdeps/Unified_ESP32_2400_TX_via_UART/c_library_v2'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
- subprocess.run([str(p/'test')],check=True)
+ result = subprocess.run([str(p/'test')],check=True,stdout=subprocess.PIPE)
+ if options.mobile_rtk:
+  (p/'wire.bin').write_bytes(result.stdout)
+  mobile = options.mobile_rtk.resolve()
+  dart = "import 'dart:io';\nimport 'dart:typed_data';\n"
+  dart += "import '" + (mobile/'lib/core/mavlink.dart').as_uri() + "';\n"
+  dart += "import '" + (mobile/'lib/core/uplink_flow.dart').as_uri() + "';\n"
+  dart += r'''
+void main(List<String> args) {
+ final wire = File(args.single).readAsBytesSync();
+ for (final chunk in [1, 3, 17, 64, wire.length]) {
+  final decoder = MavDecoder();
+  final flow = UplinkFlow();
+  final pending = <int>[];
+  final ack = <int>[];
+  var time = DateTime(2026);
+  for (var i = 0; i < wire.length; i += chunk) {
+   final end = i + chunk < wire.length ? i + chunk : wire.length;
+   for (final message in decoder.add(Uint8List.sublistView(wire, i, end))) {
+    if (message.id != 253 || message.system != 255 || message.component != 68) continue;
+    final queued = elrsPendingBytes(message);
+    if (queued != null) {
+     pending.add(queued);flow.queueReport(queued, time);
+    }
+    final confirmed = elrsAckBytes(message);
+    if (confirmed != null) {
+     ack.add(confirmed);flow.acknowledge(confirmed, time);
+    }
+    time = time.add(const Duration(seconds: 1));
+   }
+  }
+  assert(pending.first == 533 && pending.last == 0);
+  assert(ack.join(',') == '0,62,124,4294967295,12,20');
+  assert(flow.pending == 0 && flow.ackBytes == 20);
+ }
+ print('Production Ranger USB bytes decoded by MobileRTK across five USB chunk sizes: passed');
+}
+'''
+  (p/'interop.dart').write_text(dart)
+  subprocess.run([options.dart,'--enable-asserts',str(p/'interop.dart'),str(p/'wire.bin')],check=True)
 print('ELRSFLOW queue snapshots and ELRSACK: wire format, Pilot-only gating, rate limit, stall fallback, frame boundaries and wrap passed')

@@ -166,7 +166,8 @@ continue when the ACK counter is unchanged, allowing an empty/thinned queue to
 release host reservations without fabricating delivery.
 
 Updated MobileRTK replaces its workload estimate from each snapshot, reserving
-all USB writes since the preceding snapshot too (they may still be in transit).
+all outstanding USB writes plus writes completed since the preceding snapshot
+(they may still be in transit).
 This bounds conservative double-counting to one report interval, instead of
 accumulating original-USB versus compressed-RF byte debt. After 1.5 seconds of
 missing snapshots it falls back to 300 B/s; a session with no Pilot reports keeps
@@ -183,3 +184,8 @@ implementations) and `python3 tests/elrs_ack_report_test.py`. They cover packet
 and ACK loss, duplicate ACKs, aborts, link reset, terminal packets, broadcast
 silence, report throttling, MAVLink frame boundaries, counter wrap, and the exact
 MobileRTK message format. Spectra needs no protocol changes.
+
+Cross-repository wire check (optional Dart SDK and MobileRTK checkout):
+`python3 tests/elrs_ack_report_test.py --mobile-rtk /path/to/MobileRTK --dart /path/to/dart`.
+This passes actual production Ranger USB output, including interleaved telemetry,
+through MobileRTK's production decoder and flow accounting at five USB chunk sizes.
