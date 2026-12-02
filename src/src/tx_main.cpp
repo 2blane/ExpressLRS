@@ -1138,6 +1138,39 @@ static void starboundRangerSendStatusText(const char *text, uint8_t severity, ui
   TxUSB->write(buffer, length);
 }
 
+// Queue occupancy is a pacing signal, not a delivery acknowledgement. Report
+// post-conversion workload so host USB byte counts never accumulate compression
+// debt. Keep the entire active frame reserved until its final block completes.
+static void starboundRangerReportFlow()
+{
+  static bool reported = false;
+  static uint32_t lastMs = 0;
+  const uint32_t now = millis();
+  if (reported && uint32_t(now - lastMs) < 250) return;
+  uint32_t pending = starboundRangerMavlinkFrameLen;
+  if (starboundRangerRtcmNextFragment >= 0 &&
+      uint32_t(now - starboundRangerRtcmLastFragmentMs) <= 2000)
+    pending += starboundRangerRtcmBufLen;
+#if defined(PLATFORM_ESP32)
+  portENTER_CRITICAL(&starboundRangerQueueMux);
+#else
+  noInterrupts();
+#endif
+  pending += starboundRangerActiveFrameSize;
+  for (uint8_t i = 0; i < starboundRangerQueueCount; ++i)
+    pending += starboundRangerQueue[(starboundRangerQueueRead + i) % STARBOUND_RANGER_QUEUE_DEPTH].size;
+#if defined(PLATFORM_ESP32)
+  portEXIT_CRITICAL(&starboundRangerQueueMux);
+#else
+  interrupts();
+#endif
+  char text[40];
+  snprintf(text, sizeof(text), "ELRSFLOW:pending=%lu", (unsigned long)pending);
+  starboundRangerSendStatusText(text, MAV_SEVERITY_INFO, 255);
+  reported = true;
+  lastMs = now;
+}
+
 // MobileRTK consumes cumulative confirmed uplink bytes, including the two-byte
 // MAVLink transport header per block. Never imply delivery in receive-only
 // broadcast mode. Silence on stalled counters lets the app use its fallback.
@@ -1151,6 +1184,7 @@ static void starboundRangerReportUplinkAck()
     return;
 
   const uint32_t now = millis();
+  starboundRangerReportFlow();
   const uint32_t confirmed = DataUlSender.GetConfirmedBytes();
   if (haveBaseline && (uint32_t(now - lastReportMs) < 1000 || confirmed == lastReportedBytes))
     return;

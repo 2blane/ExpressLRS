@@ -154,19 +154,32 @@ MobileRTK already re-baselines when a counter decreases.
 Reports are inserted only between complete downlink MAVLink frames, including
 frame boundaries inside radio blocks so continuous telemetry cannot starve them. No ELRSACK
 messages are emitted in broadcast mode or while disconnected. If confirmation
-stops, reports stop too, allowing MobileRTK's existing 1.5-second stale-ACK
-fallback to run instead of keeping its window blocked with repeated unchanged
-counts. Broadcast continues to use the app's existing non-ACK pacing.
+stops, ACK reports stop too. Broadcast continues to use the app's existing
+non-ACK pacing.
 
-This is RF transport acknowledgement, not confirmation of an ArduPilot GPS
-injection or an RTK fix. Counts reflect the actual post-conversion RF payload,
-not the original USB input size: MSM7-to-MSM4 conversion and intentionally dropped
-corrections can make MobileRTK's byte-window estimate conservative. The existing
-fallback handles periods with no progress; this change never fabricates ACKs for
-dropped data. Receiver Wi-Fi control bytes also count when genuinely acknowledged.
+Pilot also emits `ELRSFLOW:pending=N` every 250 ms (system 255, component 68).
+This reports post-conversion queued MAVLink bytes, the whole active frame, and
+incomplete USB/RTCM input. Partial RTCM reservations expire after two seconds.
+These reports share ACK's connected-Pilot gate and safe USB frame boundaries.
+They are queue availability signals, **not delivery acknowledgements**. They
+continue when the ACK counter is unchanged, allowing an empty/thinned queue to
+release host reservations without fabricating delivery.
+
+Updated MobileRTK replaces its workload estimate from each snapshot, reserving
+all USB writes since the preceding snapshot too (they may still be in transit).
+This bounds conservative double-counting to one report interval, instead of
+accumulating original-USB versus compressed-RF byte debt. After 1.5 seconds of
+missing snapshots it falls back to 300 B/s; a session with no Pilot reports keeps
+the original 900 B/s broadcast pacing. Older firmware uses timed pacing rather
+than subtracting incompatible ACK byte units. Update MobileRTK and Ranger together.
+
+ACK counts still reflect actual RF transport receipt, not ArduPilot GPS injection
+or an RTK fix. Receiver Wi-Fi control bytes also count when genuinely acknowledged.
+MobileRTK displays live progress age and confirmed transport throughput separately
+from queue pacing; absence of reports alone cannot positively identify broadcast.
 
 Regression tests: `tests/elrs_ack_test.cpp` (link the StubbornSender/Receiver
 implementations) and `python3 tests/elrs_ack_report_test.py`. They cover packet
 and ACK loss, duplicate ACKs, aborts, link reset, terminal packets, broadcast
 silence, report throttling, MAVLink frame boundaries, counter wrap, and the exact
-MobileRTK message format. Spectra and MobileRTK need no protocol changes.
+MobileRTK message format. Spectra needs no protocol changes.

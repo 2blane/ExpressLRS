@@ -10,6 +10,7 @@ code=r'''
 #include <cassert>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include "common/mavlink.h"
 static bool starboundRangerPilot=false;
 constexpr int connected=1;
@@ -18,7 +19,19 @@ static uint32_t nowMs=0;
 static uint32_t millis(){return nowMs;}
 static bool isArmed=false;
 struct Sender{uint32_t bytes=0;uint32_t GetConfirmedBytes(){return bytes;}}DataUlSender;
-struct USB{std::vector<std::vector<uint8_t>> packets;void write(const uint8_t*p,unsigned n){packets.emplace_back(p,p+n);}}usb;
+static unsigned starboundRangerMavlinkFrameLen=3,starboundRangerRtcmBufLen=100;
+static int starboundRangerRtcmNextFragment=0;
+static uint32_t starboundRangerRtcmLastFragmentMs=0;
+static unsigned starboundRangerActiveFrameSize=80;
+constexpr unsigned STARBOUND_RANGER_QUEUE_DEPTH=24;
+struct Frame{unsigned size;};
+static Frame starboundRangerQueue[24]={{200},{150}};
+static unsigned starboundRangerQueueCount=2,starboundRangerQueueRead=0;
+static void noInterrupts(){} static void interrupts(){}
+static std::vector<std::vector<uint8_t>> flows;
+struct USB{std::vector<std::vector<uint8_t>> packets;void write(const uint8_t*p,unsigned n){const char *tag="ELRSFLOW:";
+ if(std::search(p,p+n,tag,tag+9)!=p+n)flows.emplace_back(p,p+n);
+ else packets.emplace_back(p,p+n);}}usb;
 static USB *TxUSB=&usb;
 static std::string lastText(){
  mavlink_message_t m; mavlink_status_t st;bool valid=false;
@@ -32,15 +45,29 @@ static std::string lastText(){
 '''+s[s.index('static uint16_t starboundRangerDlRemaining'):s.index('static void starboundRangerSendStatusText')]+s[a:b]+r'''
 int main(){
  starboundRangerSendStatusText("X",MAV_SEVERITY_INFO);assert(lastText()=="X");usb.packets.clear();
- starboundRangerReportUplinkAck();assert(usb.packets.empty()); // broadcast
+ starboundRangerReportUplinkAck();assert(usb.packets.empty() && flows.empty()); // broadcast
  starboundRangerPilot=true;connectionState=0;starboundRangerReportUplinkAck();assert(usb.packets.empty());
  connectionState=connected;starboundRangerDlHeaderLen=1;starboundRangerReportUplinkAck();assert(usb.packets.empty());
  starboundRangerDlHeaderLen=0;starboundRangerReportUplinkAck();assert(lastText()=="ELRSACK:bytes=0");
+ assert(flows.size()==1);
+ auto saved=usb.packets;usb.packets=flows;
+ // Same source ID and MAVLink wire encoding as ACK; snapshot includes the
+ // complete active frame, queued frames and incomplete USB/RTCM input.
+ mavlink_message_t fm; mavlink_status_t fs; bool ok=false;
+ for(auto c:flows.back())if(mavlink_parse_char(MAVLINK_COMM_1,c,&fm,&fs))ok=true;
+ assert(ok && fm.sysid==255 && fm.compid==68 && fm.msgid==253);
+ mavlink_statustext_t ft{};mavlink_msg_statustext_decode(&fm,&ft);
+ assert(std::string(ft.text)=="ELRSFLOW:pending=533");
+ usb.packets=saved;
+ nowMs=249;starboundRangerReportUplinkAck();assert(flows.size()==1);
+ nowMs=250;starboundRangerReportUplinkAck();assert(flows.size()==2);
+
  DataUlSender.bytes=62;nowMs=999;starboundRangerReportUplinkAck();assert(usb.packets.size()==1);
  nowMs=1000;starboundRangerDlRemaining=5;starboundRangerReportUplinkAck();assert(usb.packets.size()==1);
  starboundRangerDlRemaining=0;starboundRangerReportUplinkAck();assert(lastText()=="ELRSACK:bytes=62");
  nowMs=4000;starboundRangerReportUplinkAck();assert(usb.packets.size()==2); // no zero-progress heartbeat: app can fall back
- starboundRangerPilot=false;DataUlSender.bytes=124;starboundRangerReportUplinkAck();assert(usb.packets.size()==2);
+ const auto flowCount=flows.size();
+ starboundRangerPilot=false;DataUlSender.bytes=124;starboundRangerReportUplinkAck();assert(usb.packets.size()==2 && flows.size()==flowCount);
  starboundRangerPilot=true;starboundRangerReportUplinkAck();assert(lastText()=="ELRSACK:bytes=124");
  nowMs+=1000;DataUlSender.bytes=0xffffffff;starboundRangerReportUplinkAck();assert(lastText()=="ELRSACK:bytes=4294967295");
  nowMs+=1000;DataUlSender.bytes=12;starboundRangerReportUplinkAck();assert(lastText()=="ELRSACK:bytes=12"); // MobileRTK re-baselines on wrap
@@ -56,6 +83,14 @@ int main(){
  std::vector<unsigned> messages;mavlink_message_t parsed; mavlink_status_t status;
  for(auto &part:usb.packets)for(auto c:part)if(mavlink_parse_char(MAVLINK_COMM_1,c,&parsed,&status))messages.push_back(parsed.msgid);
  assert((messages==std::vector<unsigned>{0,253,0}));
+ nowMs+=250;starboundRangerActiveFrameSize=0;starboundRangerQueueCount=0;
+ starboundRangerMavlinkFrameLen=0; // old incomplete RTCM must expire
+ starboundRangerReportUplinkAck();
+ ok=false;for(auto c:flows.back())if(mavlink_parse_char(MAVLINK_COMM_1,c,&fm,&fs))ok=true;
+ assert(ok);mavlink_msg_statustext_decode(&fm,&ft);
+ assert(std::string(ft.text)=="ELRSFLOW:pending=0");
+ const auto disconnectedFlows=flows.size();connectionState=0;nowMs+=1000;
+ starboundRangerReportUplinkAck();assert(flows.size()==disconnectedFlows);
 
 }
 '''
@@ -63,4 +98,4 @@ with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.cpp').write_text(code)
  subprocess.run(['c++','-std=c++11','-Wno-address-of-packed-member','-fsanitize=address,undefined','-I'+str(root/'src/.pio/libdeps/Unified_ESP32_2400_TX_via_UART/c_library_v2'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
-print('ELRSACK: wire format, Pilot-only gating, rate limit, stall fallback, frame boundaries and wrap passed')
+print('ELRSFLOW queue snapshots and ELRSACK: wire format, Pilot-only gating, rate limit, stall fallback, frame boundaries and wrap passed')
