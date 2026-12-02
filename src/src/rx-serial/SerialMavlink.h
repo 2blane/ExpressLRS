@@ -22,6 +22,7 @@ public:
     int getMaxSerialReadSize() override;
     void sendQueuedData(uint32_t maxBytesToSend) override;
 
+    void forwardBroadcastFrame(const uint8_t *data, uint16_t size);
     void forwardMessage(const uint8_t *data);
     bool GetNextPayload(uint8_t *nextPayloadSize, uint8_t *payloadData);
     void ResetState();
@@ -44,6 +45,8 @@ private:
 
     uint32_t lastSentFlowCtrl = 0;
 #if defined(STARBOUND_RECEIVER)
+    uint8_t uplinkFrame[280]{};
+    uint16_t uplinkFrameLen = 0, uplinkFrameExpected = 0;
     uint16_t pilotRcFramesReceived = 0;
     uint16_t pilotRcOverridesSent = 0;
     uint32_t lastBroadcastMessageReceived = 0;

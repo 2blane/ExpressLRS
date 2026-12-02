@@ -1,3 +1,5 @@
+For paired broadcast RTK and Pocket/phone operation, see [RTK.md](RTK.md).
+
 Run ./build.sh and the firmware for Starbound Spectra will be created as elrsCombined.bin to upload to the ELRS ESP32-C3FH4.
 
 The Starbound receiver currently starts in broadcast receive-only mode. Change

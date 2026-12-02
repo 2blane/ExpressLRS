@@ -246,7 +246,7 @@ void SerialMavlink::sendQueuedData(uint32_t maxBytesToSend)
     // RADIO_STATUS is state/diagnostic telemetry, not an RC transport clock.
     // Sending it at 100 Hz needlessly competes with the 100 Hz override stream
     // on the flight-controller UART and can exhaust ArduPilot's receive budget.
-    const uint32_t radioStatusInterval = BROADCAST_RADIO_STATUS_INTERVAL;
+    const uint32_t radioStatusInterval = broadcastMode ? BROADCAST_RADIO_STATUS_INTERVAL : 50;
     const uint16_t statusRxCounter = broadcastMode
         ? starboundReceiverHardwareErrors() : pilotRcFramesReceived;
     const uint16_t statusTxCounter = broadcastMode
@@ -280,7 +280,7 @@ void SerialMavlink::sendQueuedData(uint32_t maxBytesToSend)
         }
     }
 
-    // Both modes report status once per second. Pilot RC overrides retain their
+    // Broadcast reports at 1 Hz; Pilot flow control reports at 20 Hz. RC overrides retain their
     // independent 100 Hz cadence. Broadcast keeps the last RF-chip RSSI until
     // another valid packet arrives; sparse show traffic must not read as 0.
     if ((now - lastSentFlowCtrl) > radioStatusInterval)
@@ -450,18 +450,60 @@ void SerialMavlink::event()
 #endif
 }
 
+void SerialMavlink::forwardBroadcastFrame(const uint8_t *data, uint16_t size)
+{
+#if defined(STARBOUND_RECEIVER)
+    lastBroadcastMessageReceived = millis();
+    queueSerialBytes(data, size);
+#endif
+}
+
 void SerialMavlink::forwardMessage(const uint8_t *data)
 {
 #if defined(STARBOUND_RECEIVER)
-    if (starboundReceiverIsBroadcastMode())
+    if (starboundReceiverIsBroadcastMode()) lastBroadcastMessageReceived = millis();
+    // The stubborn receiver delivers an ordered byte stream in <=64 byte chunks,
+    // so one GPS_RTCM_DATA frame spans several chunks. Locally generated RC
+    // overrides and RADIO_STATUS share the UART queue, so forwarding chunks as
+    // they arrive would splice those frames into the middle of a relayed frame
+    // and ArduPilot would discard it. Reassemble each frame using its length
+    // field and queue it atomically. Bytes are not reserialized, so unknown
+    // dialect messages and signatures pass through unchanged.
+    const uint8_t *chunk = data + CRSF_FRAME_NOT_COUNTED_BYTES;
+
+    for (uint8_t i = 0; i < data[1]; ++i)
     {
-        lastBroadcastMessageReceived = millis();
-        // DataUlReceiveComplete has already reassembled one complete MAVLink
-        // frame. Forward it verbatim so ArduPilot dialect messages such as
-        // LED_CONTROL are not rejected by ELRS's common-dialect parser.
-        queueSerialBytes(data + CRSF_FRAME_NOT_COUNTED_BYTES, data[1]);
-        return;
+        const uint8_t c = chunk[i];
+        if (uplinkFrameLen == 0 && c != MAVLINK_STX && c != MAVLINK_STX_MAVLINK1)
+        {
+            continue;
+        }
+        uplinkFrame[uplinkFrameLen++] = c;
+        if (uplinkFrameExpected == 0)
+        {
+            if (uplinkFrame[0] == MAVLINK_STX_MAVLINK1 && uplinkFrameLen == 2)
+            {
+                uplinkFrameExpected = uplinkFrame[1] + MAVLINK_CORE_HEADER_MAVLINK1_LEN + 1 + MAVLINK_NUM_CHECKSUM_BYTES;
+            }
+            else if (uplinkFrame[0] == MAVLINK_STX && uplinkFrameLen == 3)
+            {
+                uplinkFrameExpected = uplinkFrame[1] + MAVLINK_NUM_HEADER_BYTES + MAVLINK_NUM_CHECKSUM_BYTES +
+                    ((uplinkFrame[2] & MAVLINK_IFLAG_SIGNED) ? MAVLINK_SIGNATURE_BLOCK_LEN : 0);
+            }
+        }
+        if (uplinkFrameExpected != 0 && uplinkFrameLen >= uplinkFrameExpected)
+        {
+            queueSerialBytes(uplinkFrame, uplinkFrameLen);
+            uplinkFrameLen = 0;
+            uplinkFrameExpected = 0;
+        }
+        else if (uplinkFrameLen >= sizeof(uplinkFrame))
+        {
+            uplinkFrameLen = 0;
+            uplinkFrameExpected = 0;
+        }
     }
+    return;
 #endif
     mavlinkOutputBuffer.atomicPushBytes(data + 2, data[1]);
 }
@@ -487,6 +529,7 @@ void SerialMavlink::ResetState()
     mavlinkOutputBuffer.flush();
     mavlinkSerialOutputBuffer.flush();
 #if defined(STARBOUND_RECEIVER)
+    uplinkFrameLen = uplinkFrameExpected = 0;
     pilotRcFramesReceived = 0;
     pilotRcOverridesSent = 0;
     lastBroadcastMessageReceived = 0;

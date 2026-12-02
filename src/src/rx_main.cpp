@@ -1,3 +1,4 @@
+#include "starbound_broadcast.h"
 #include "remote_power.h"
 #include "CRSFRouter.h"
 #include "LowPassFilter.h"
@@ -147,6 +148,7 @@ static bool telemBurstValid;
 // Pilot mode remains available through the MAVLink mode command.
 static constexpr bool StarboundBroadcastModeDefault = true;
 static volatile bool ReceiverInBroadcastMode;
+static StarboundBroadcast::Receiver starboundBroadcastFrame;
 static volatile bool StarboundPilotUsesMavlinkOta;
 static uint8_t StarboundNormalUid[UID_LEN];
 static bool StarboundNormalWebserverPreventAutoStart;
@@ -1210,7 +1212,11 @@ bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
         StarboundBroadcastLastValidPacket = millis();
         if (otaPktPtr->std.type == PACKET_TYPE_DATA)
         {
-            ProcessRfPacket_DataUl(otaPktPtr);
+            if (!OtaIsFullRes && otaPktPtr->std.data_ul.packageIndex >= StarboundBroadcast::First)
+                starboundBroadcastFrame.receive(otaPktPtr->std.data_ul.packageIndex,
+                    otaPktPtr->std.data_ul.payload, millis());
+            else
+                ProcessRfPacket_DataUl(otaPktPtr);
             Radio.GetLastPacketStats();
             getRFlinkInfo();
         }
@@ -1791,7 +1797,7 @@ uint16_t starboundReceiverHardwareErrors()
 
 uint16_t starboundReceiverCrcErrors()
 {
-    return (uint16_t)StarboundBroadcastCrcErrors;
+    return (uint16_t)(StarboundBroadcastCrcErrors + starboundBroadcastFrame.rejected);
 }
 
 void starboundReceiverSetBroadcastMode(bool enabled)
@@ -1805,6 +1811,7 @@ void starboundReceiverSetBroadcastMode(bool enabled)
     // connected handset from refilling queues while its link is torn down.
     if (enabled)
     {
+        starboundBroadcastFrame.reset();
         ReceiverInBroadcastMode = true;
     }
 
@@ -1851,12 +1858,13 @@ void starboundReceiverSetBroadcastMode(bool enabled)
         return;
     }
 
+    starboundBroadcastFrame.reset();
     ReceiverInBroadcastMode = false;
     webserverPreventAutoStart = StarboundNormalWebserverPreventAutoStart;
     memcpy(UID, StarboundNormalUid, UID_LEN);
     OtaUpdateCrcInitFromUid();
     FHSSrandomiseFHSSsequence(OtaGetUidSeed());
-    uint8_t normalRateIndex = config.GetRateInitialIdx();
+    uint8_t normalRateIndex = enumRatetoIndexSafe(RATE_LORA_2G4_333HZ_8CH);
     if (!isSupportedRFRate(normalRateIndex))
     {
         normalRateIndex = enumRatetoIndexSafe(RATE_LORA_2G4_250HZ);
@@ -2359,6 +2367,14 @@ void loop()
 {
     unsigned long now = millis();
 
+#if defined(STARBOUND_RECEIVER)
+    if (starboundBroadcastFrame.ready)
+    {
+        if (ReceiverInBroadcastMode && config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+            ((SerialMavlink *)serialIO)->forwardBroadcastFrame(starboundBroadcastFrame.data, starboundBroadcastFrame.size);
+        starboundBroadcastFrame.reset();
+    }
+#endif
     if (DataUlReceiver.HasFinishedData())
     {
         DataUlReceiveComplete();
