@@ -140,3 +140,33 @@ the matching RF resync marker before processing new data. This prevents later
 blocks being appended across a missing block. The affected message is lost;
 the next fresh message starts cleanly. The resync path is covered by the real
 StubbornSender test and the production scheduler/receiver assembly tests.
+
+## MobileRTK ELRSACK flow control
+
+In connected Pilot mode Ranger emits MAVLink STATUSTEXT messages of the exact
+form `ELRSACK:bytes=N`, from system ID 255 as required by MobileRTK. It sends an initial baseline, then at most once per second
+when the counter advances. The counter includes only payload bytes acknowledged
+by ELRS's uplink sender (including MAVLink block headers); retransmissions,
+padding, terminal empty packets, and unacknowledged/aborted bytes do not count.
+It persists across link and wake resets and wraps as an unsigned 32-bit value;
+MobileRTK already re-baselines when a counter decreases.
+
+Reports are inserted only between complete downlink MAVLink frames, including
+frame boundaries inside radio blocks so continuous telemetry cannot starve them. No ELRSACK
+messages are emitted in broadcast mode or while disconnected. If confirmation
+stops, reports stop too, allowing MobileRTK's existing 1.5-second stale-ACK
+fallback to run instead of keeping its window blocked with repeated unchanged
+counts. Broadcast continues to use the app's existing non-ACK pacing.
+
+This is RF transport acknowledgement, not confirmation of an ArduPilot GPS
+injection or an RTK fix. Counts reflect the actual post-conversion RF payload,
+not the original USB input size: MSM7-to-MSM4 conversion and intentionally dropped
+corrections can make MobileRTK's byte-window estimate conservative. The existing
+fallback handles periods with no progress; this change never fabricates ACKs for
+dropped data. Receiver Wi-Fi control bytes also count when genuinely acknowledged.
+
+Regression tests: `tests/elrs_ack_test.cpp` (link the StubbornSender/Receiver
+implementations) and `python3 tests/elrs_ack_report_test.py`. They cover packet
+and ACK loss, duplicate ACKs, aborts, link reset, terminal packets, broadcast
+silence, report throttling, MAVLink frame boundaries, counter wrap, and the exact
+MobileRTK message format. Spectra and MobileRTK need no protocol changes.

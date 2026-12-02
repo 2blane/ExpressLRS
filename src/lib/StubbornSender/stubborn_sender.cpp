@@ -108,6 +108,7 @@ void StubbornSender::ConfirmCurrentPayload(bool telemetryConfirmValue)
             break;
         }
 
+        confirmedBytes += bytesLastPayload;
         currentOffset += bytesLastPayload;
         if (currentOffset >= length)
         {

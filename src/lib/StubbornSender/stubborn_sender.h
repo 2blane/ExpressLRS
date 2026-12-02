@@ -27,9 +27,13 @@ public:
     // A resync may finish by abandoning a block, not by delivering it.
     // Stream users must discard the enclosing frame before sending more bytes.
     bool ConsumeTransferAbort() { bool value = transferAborted; transferAborted = false; return value; }
+    // Cumulative payload bytes actually acknowledged, excluding retransmissions
+    // and padding. Monotonic across link resets; uint32_t wrap is intentional.
+    uint32_t GetConfirmedBytes() const { return confirmedBytes; }
     bool IsActive() const { return senderState != SENDER_IDLE; }
     uint16_t GetMaxPacketsBeforeResync() const { return maxWaitCount; }
 private:
+    volatile uint32_t confirmedBytes = 0;
     bool transferAborted = false;
     uint8_t *data;
     uint8_t length;

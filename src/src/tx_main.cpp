@@ -1124,14 +1124,63 @@ static void starboundRangerTrackDownlink(const uint8_t *data, uint8_t count)
   }
 }
 
-static void starboundRangerSendStatusText(const char *text, uint8_t severity)
+static void starboundRangerSendStatusText(const char *text, uint8_t severity, uint8_t sourceSystem = 0)
 {
+  // MAVLink copies exactly 50 bytes, even when the caller supplies a short
+  // C string. Pad locally so ACKs/notices never read beyond that string.
+  char padded[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN]{};
+  strncpy(padded, text, sizeof(padded));
   mavlink_message_t msg;
-  mavlink_msg_statustext_pack(starboundRangerVehicleSysId, MAV_COMP_ID_TELEMETRY_RADIO, &msg,
-                              severity, text, 0, 0);
+  mavlink_msg_statustext_pack(sourceSystem ? sourceSystem : starboundRangerVehicleSysId, MAV_COMP_ID_TELEMETRY_RADIO, &msg,
+                              severity, padded, 0, 0);
   uint8_t buffer[MAVLINK_MAX_PACKET_LEN];
   const uint16_t length = mavlink_msg_to_send_buffer(buffer, &msg);
   TxUSB->write(buffer, length);
+}
+
+// MobileRTK consumes cumulative confirmed uplink bytes, including the two-byte
+// MAVLink transport header per block. Never imply delivery in receive-only
+// broadcast mode. Silence on stalled counters lets the app use its fallback.
+static void starboundRangerReportUplinkAck()
+{
+  static bool haveBaseline = false;
+  static uint32_t lastReportMs = 0;
+  static uint32_t lastReportedBytes = 0;
+  if (!starboundRangerPilot || connectionState != connected ||
+      starboundRangerDlRemaining != 0 || starboundRangerDlHeaderLen != 0)
+    return;
+
+  const uint32_t now = millis();
+  const uint32_t confirmed = DataUlSender.GetConfirmedBytes();
+  if (haveBaseline && (uint32_t(now - lastReportMs) < 1000 || confirmed == lastReportedBytes))
+    return;
+
+  char text[40];
+  snprintf(text, sizeof(text), "ELRSACK:bytes=%lu", (unsigned long)confirmed);
+  // MobileRTK accepts ELRSACK only from the radio/GCS system ID 255.
+  starboundRangerSendStatusText(text, MAV_SEVERITY_INFO, 255);
+  haveBaseline = true;
+  lastReportMs = now;
+  lastReportedBytes = confirmed;
+}
+
+// A frame boundary may occur inside an ELRS downlink block. Flush the vehicle
+// bytes up to that boundary before inserting an ACK, then resume the stream.
+// Waiting only for block boundaries can starve reports under continuous telemetry.
+static void starboundRangerWriteDownlink(const uint8_t *data, uint8_t count)
+{
+  uint8_t start = 0;
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    starboundRangerTrackDownlink(data + i, 1);
+    if (starboundRangerDlRemaining == 0 && starboundRangerDlHeaderLen == 0)
+    {
+      TxUSB->write(data + start, i + 1 - start);
+      start = i + 1;
+      starboundRangerReportUplinkAck();
+    }
+  }
+  if (start < count) TxUSB->write(data + start, count - start);
 }
 
 static void starboundRangerReportRtcm()
@@ -3006,6 +3055,7 @@ void loop()
   }
 
 #if defined(STARBOUND_RANGER)
+  starboundRangerReportUplinkAck();
   starboundRangerReportRtcm();
   if (starboundRangerPilot) checkSendLinkStatsToHandset(now);
 #endif
@@ -3028,9 +3078,10 @@ void loop()
           convert_mavlink_to_crsf_telem(CRSF_ADDRESS_RADIO_TRANSMITTER, CRSFinBuffer, count);
           // forward raw mavlink data to USB
 #if defined(STARBOUND_RANGER)
-          starboundRangerTrackDownlink(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count);
-#endif
+          starboundRangerWriteDownlink(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count);
+#else
           TxUSB->write(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count);
+#endif
           // And to the backpack if we have one
           if (TxUSB != BackpackOrLogStrm)
           {
