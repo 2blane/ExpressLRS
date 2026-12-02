@@ -461,6 +461,17 @@ void SerialMavlink::forwardBroadcastFrame(const uint8_t *data, uint16_t size)
 void SerialMavlink::forwardMessage(const uint8_t *data)
 {
 #if defined(STARBOUND_RECEIVER)
+    const uint32_t now = millis();
+    // Transport blocks have 65 bytes including their two-byte header.
+    // Never trust a damaged/legacy length to read beyond DataUlBuffer.
+    if (data[1] > 63)
+    {
+        uplinkFrameLen = uplinkFrameExpected = 0;
+        return;
+    }
+    if (uplinkFrameLen && uint32_t(now - uplinkLastChunkMs) > 2000)
+        uplinkFrameLen = uplinkFrameExpected = 0;
+    uplinkLastChunkMs = now;
     if (starboundReceiverIsBroadcastMode()) lastBroadcastMessageReceived = millis();
     // The stubborn receiver delivers an ordered byte stream in <=64 byte chunks,
     // so one GPS_RTCM_DATA frame spans several chunks. Locally generated RC

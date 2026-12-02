@@ -12,10 +12,11 @@ code=r'''
 #include "common/mavlink.h"
 #define STARBOUND_RECEIVER
 #define CRSF_FRAME_NOT_COUNTED_BYTES 2
-static uint32_t millis(){return 1;}
+static uint32_t nowMs=1; static uint32_t millis(){return nowMs;}
 static bool starboundReceiverIsBroadcastMode(){return false;}
 struct Buffer {void atomicPushBytes(const uint8_t *,uint16_t){assert(false);}};
 struct SerialMavlink {
+    uint32_t uplinkLastChunkMs=0;
     uint8_t uplinkFrame[280]{};
     uint16_t uplinkFrameLen=0,uplinkFrameExpected=0;
     uint32_t lastBroadcastMessageReceived=0;
@@ -26,6 +27,13 @@ struct SerialMavlink {
 };
 '''+s[a:b]+r'''
 int main(){
+ SerialMavlink damaged; uint8_t chunk[65]{};chunk[1]=255;
+ damaged.forwardMessage(chunk);assert(damaged.queued.empty());
+ chunk[1]=3;chunk[2]=0xfd;chunk[3]=100;chunk[4]=0;
+ damaged.forwardMessage(chunk);assert(damaged.uplinkFrameLen==3);
+ nowMs+=2001;uint8_t complete[14]{};complete[1]=12;complete[2]=0xfd;
+ damaged.forwardMessage(complete);assert(damaged.queued.size()==1 && damaged.queued[0].size()==12);
+
  for(bool v2:{false,true}) for(bool sign:{false,true}) {
   if(!v2 && sign)continue;
   for(unsigned payload=0;payload<=255;++payload) {

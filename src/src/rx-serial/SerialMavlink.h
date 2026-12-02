@@ -45,6 +45,7 @@ private:
 
     uint32_t lastSentFlowCtrl = 0;
 #if defined(STARBOUND_RECEIVER)
+    uint32_t uplinkLastChunkMs = 0;
     uint8_t uplinkFrame[280]{};
     uint16_t uplinkFrameLen = 0, uplinkFrameExpected = 0;
     uint16_t pilotRcFramesReceived = 0;

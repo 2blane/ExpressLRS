@@ -91,6 +91,8 @@ Ranger:
 bash src/build.sh
 python3 tests/rtk_forwarding_test.py
 python3 tests/ranger_scheduler_test.py
+python3 tests/ranger_heartbeat_test.py
+python3 tests/ranger_mode_test.py
 ```
 
 Run each branch's existing remote-power host test as described in `REMOTE_POWER.md`.
@@ -103,3 +105,30 @@ correction age/RTK fix on multiple receivers, Pocket stick latency and failsafe
 under continuous phone corrections, screen mode changes, and loss/reconnection of
 the handset. Host tests and builds do not verify RF range, actual RTK fixes, phone
 USB compatibility, or the screen/ArduPilot integration on hardware.
+
+## Audit hardening
+
+USB frame assembly tolerates up to one second between reads. RTCM fragment
+assemblies must retain the same sender and sequence and finish without a gap
+longer than two seconds. Invalid MAVLink 2 correction checksums are
+dropped, rather than admitted as ordinary command traffic. Signed corrections
+retain their original bytes but are still classified as corrections for queue
+priority, eviction, and expiry. Queued corrections
+older than two seconds are discarded before selection; an in-flight transfer
+still follows ELRS acknowledgement/resynchronization behavior.
+
+Receiver UART assembly rejects oversized transport lengths and abandons partial
+frames after a two-second gap. Resetting the ELRS receiver clears its completed
+packet flag, preventing stale delivery after mode/wake resets. Host tests now
+exercise the real StubbornSender/Receiver with packet and acknowledgement loss.
+
+Ranger wake and receiver-Wi-Fi guards use CRC-validated autopilot heartbeats.
+A known armed state remains guarded if telemetry disappears; a fresh disarmed
+heartbeat takes precedence over CH5, which can be a flight-mode switch. With no
+fresh disarmed heartbeat and no known armed state, the handset remains the
+fallback. Wake resets partial downlink parsing state as well as correction queues.
+
+Both branches also include `tests/stubborn_reset_test.cpp`; build it with the
+`StubbornSender` and `StubbornReceiver` implementation files and include paths.
+This regression exercises reset after completion and delivery under packet/ACK
+loss using the production transport classes.

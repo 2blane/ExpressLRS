@@ -4,7 +4,7 @@
 #include "stubborn_sender.h"
 
 StubbornSender::StubbornSender()
-    : data(nullptr), length(0)
+    : data(nullptr), length(0), maxPackageIndex(0)
 {
     ResetState();
 }

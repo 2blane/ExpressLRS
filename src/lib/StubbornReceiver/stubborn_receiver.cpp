@@ -4,10 +4,9 @@
 #include "stubborn_receiver.h"
 
 StubbornReceiver::StubbornReceiver()
+    : data(nullptr), length(0), maxPackageIndex(0)
 {
     ResetState();
-    data = nullptr;
-    length = 0;
 }
 
 void StubbornReceiver::setMaxPackageIndex(uint8_t maxPackageIndex)
@@ -21,6 +20,7 @@ void StubbornReceiver::setMaxPackageIndex(uint8_t maxPackageIndex)
 
 void StubbornReceiver::ResetState()
 {
+    finishedData = false;
     currentPackage = 1;
     currentOffset = 0;
     telemetryConfirm = false;
