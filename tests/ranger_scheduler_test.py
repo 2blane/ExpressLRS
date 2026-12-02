@@ -22,7 +22,8 @@ static uint32_t nowMs=1; static uint32_t millis(){return nowMs;}
 static bool OtaIsFullRes=false,starboundRangerHasSeenMavlink=false;
 struct StubbornReceiver {bool GetCurrentConfirm(){return false;}};
 struct StubbornSender {
- bool active=false; unsigned offset=0;
+ bool active=false,aborted=false; unsigned offset=0;
+ bool ConsumeTransferAbort(){bool result=aborted;aborted=false;return result;}
  std::vector<uint8_t> data;
  std::vector<std::vector<uint8_t>> blocks;
  bool IsActive(){return active;}
@@ -65,6 +66,16 @@ int main(){
    assert(received==frame);
   }
  }
+ // Abandoned block must discard its enclosing frame, then start a fresh frame.
+ reset(true);std::vector<uint8_t> interrupted(194);interrupted[0]=0xfd;interrupted[1]=182;
+ starboundRangerQueueMavlinkFrame(interrupted.data(),194,true);
+ OTA_Packet_s interruptedPacket{};assert(starboundRangerPackDataUl(&interruptedPacket));
+ DataUlSender.active=false;DataUlSender.aborted=true;DataUlSender.blocks.clear();
+ std::vector<uint8_t> fresh(12);fresh[0]=0xfd;fresh[3]=99;
+ starboundRangerQueueMavlinkFrame(fresh.data(),12,false);
+ while(starboundRangerPackDataUl(&interruptedPacket)){}
+ assert(DataUlSender.blocks.size()==1);
+ assert(std::vector<uint8_t>(DataUlSender.blocks[0].begin()+2,DataUlSender.blocks[0].end())==fresh);
  // Expired corrections drop while an old command remains deliverable.
  reset(false);std::vector<uint8_t> stale(12);stale[0]=0xfd;
  starboundRangerQueueMavlinkFrame(stale.data(),12,true);

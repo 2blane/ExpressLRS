@@ -20,6 +20,7 @@ void StubbornSender::setMaxPackageIndex(uint8_t maxPackageIndex)
 
 void StubbornSender::ResetState()
 {
+    transferAborted = false;
     bytesLastPayload = 0;
     currentOffset = 0;
     currentPackage = 1;
@@ -40,6 +41,7 @@ void StubbornSender::SetDataToTransmit(uint8_t* dataToTransmit, uint8_t lengthTo
     //     return;
     // }
 
+    transferAborted = false;
     length = lengthToTransmit;
     data = dataToTransmit;
     currentOffset = 0;
@@ -100,6 +102,7 @@ void StubbornSender::ConfirmCurrentPayload(bool telemetryConfirmValue)
             if (waitCount > maxWaitCount)
             {
                 telemetryConfirmExpectedValue = !telemetryConfirmValue;
+                transferAborted = true;
                 nextSenderState = RESYNC;
             }
             break;
@@ -137,6 +140,7 @@ void StubbornSender::ConfirmCurrentPayload(bool telemetryConfirmValue)
             if (waitCount > maxWaitCount)
             {
                 telemetryConfirmExpectedValue = !telemetryConfirmValue;
+                transferAborted = true;
                 nextSenderState = RESYNC;
             }
         }

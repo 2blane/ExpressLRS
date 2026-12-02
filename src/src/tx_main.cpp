@@ -787,6 +787,13 @@ static bool ICACHE_RAM_ATTR starboundRangerPackDataUl(OTA_Packet_s *otaPkt)
 {
   if (!starboundRangerPilot || !DataUlSender.IsActive())
   {
+    if (starboundRangerPilot && DataUlSender.ConsumeTransferAbort())
+    {
+      // RX clears its partial UART frame on the same RF resync marker.
+      // Never append a later block after the sender abandoned this one.
+      if (starboundRangerActiveFrameSize) ++starboundRangerQueueDrops;
+      starboundRangerActiveFrameSize = starboundRangerActiveFrameOffset = 0;
+    }
     if (starboundRangerActiveFrameSize > 0 &&
         starboundRangerActiveFrameOffset >= starboundRangerActiveFrameSize)
     {
