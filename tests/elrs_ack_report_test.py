@@ -96,6 +96,12 @@ int main(){
  assert(std::string(ft.text)=="ELRSFLOW:pending=0");
  const auto disconnectedFlows=flows.size();connectionState=0;nowMs+=1000;
  starboundRangerReportUplinkAck();assert(flows.size()==disconnectedFlows);
+ const auto ackCount=usb.packets.size();connectionState=connected;
+ starboundRangerReportUplinkAck();
+ assert(flows.size()==disconnectedFlows+1 && usb.packets.size()==ackCount);
+ // Reconnection restores queue pacing without inventing radio delivery.
+ nowMs+=1000;DataUlSender.bytes+=10;starboundRangerReportUplinkAck();
+ assert(lastText()=="ELRSACK:bytes=30");
  fwrite(wireOutput.data(),1,wireOutput.size(),stdout);
 
 }
@@ -135,8 +141,8 @@ void main(List<String> args) {
    }
   }
   assert(pending.first == 533 && pending.last == 0);
-  assert(ack.join(',') == '0,62,124,4294967295,12,20');
-  assert(flow.pending == 0 && flow.ackBytes == 20);
+  assert(ack.join(',') == '0,62,124,4294967295,12,20,30');
+  assert(flow.pending == 0 && flow.ackBytes == 30);
  }
  print('Production Ranger USB bytes decoded by MobileRTK across five USB chunk sizes: passed');
 }
