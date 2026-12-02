@@ -458,6 +458,13 @@ void SerialMavlink::forwardBroadcastFrame(const uint8_t *data, uint16_t size)
 #endif
 }
 
+void SerialMavlink::ResetUplinkFrame()
+{
+#if defined(STARBOUND_RECEIVER)
+    uplinkFrameLen = uplinkFrameExpected = 0;
+#endif
+}
+
 void SerialMavlink::forwardMessage(const uint8_t *data)
 {
 #if defined(STARBOUND_RECEIVER)

@@ -24,9 +24,13 @@ public:
     void SetDataToTransmit(uint8_t* dataToTransmit, uint8_t lengthToTransmit);
     uint8_t GetCurrentPayload(uint8_t *outData, uint8_t maxLen);
     void ConfirmCurrentPayload(bool telemetryConfirmValue);
+    // A resync may finish by abandoning a block, not by delivering it.
+    // Stream users must discard the enclosing frame before sending more bytes.
+    bool ConsumeTransferAbort() { bool value = transferAborted; transferAborted = false; return value; }
     bool IsActive() const { return senderState != SENDER_IDLE; }
     uint16_t GetMaxPacketsBeforeResync() const { return maxWaitCount; }
 private:
+    bool transferAborted = false;
     uint8_t *data;
     uint8_t length;
     uint8_t currentOffset;

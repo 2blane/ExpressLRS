@@ -23,6 +23,7 @@ public:
     void sendQueuedData(uint32_t maxBytesToSend) override;
 
     void forwardBroadcastFrame(const uint8_t *data, uint16_t size);
+    void ResetUplinkFrame();
     void forwardMessage(const uint8_t *data);
     bool GetNextPayload(uint8_t *nextPayloadSize, uint8_t *payloadData);
     void ResetState();

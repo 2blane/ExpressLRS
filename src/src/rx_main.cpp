@@ -149,6 +149,7 @@ static bool telemBurstValid;
 static constexpr bool StarboundBroadcastModeDefault = true;
 static volatile bool ReceiverInBroadcastMode;
 static StarboundBroadcast::Receiver starboundBroadcastFrame;
+static volatile bool starboundUplinkResyncPending = false;
 static volatile bool StarboundPilotUsesMavlinkOta;
 static uint8_t StarboundNormalUid[UID_LEN];
 static bool StarboundNormalWebserverPreventAutoStart;
@@ -1000,6 +1001,10 @@ static void ICACHE_RAM_ATTR ProcessRfPacket_DataUl(OTA_Packet_s const * const ot
 #endif
         )
     {
+#if defined(STARBOUND_RECEIVER)
+        if (!ReceiverInBroadcastMode && packageIndex == ELRS_MSP_MAX_PACKAGES)
+            starboundUplinkResyncPending = true;
+#endif
         DataUlReceiver.ReceiveData(packageIndex, payload, dataLen);
     }
 }
@@ -2368,6 +2373,12 @@ void loop()
     unsigned long now = millis();
 
 #if defined(STARBOUND_RECEIVER)
+    if (starboundUplinkResyncPending)
+    {
+        starboundUplinkResyncPending = false;
+        if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+            ((SerialMavlink *)serialIO)->ResetUplinkFrame();
+    }
     if (starboundBroadcastFrame.ready)
     {
         if (ReceiverInBroadcastMode && config.GetSerialProtocol() == PROTOCOL_MAVLINK)

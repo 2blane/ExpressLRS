@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'src/src/rx-serial/SerialMavlink.cpp').read_text()
-a=s.index('void SerialMavlink::forwardMessage(');b=s.index('\nbool SerialMavlink::GetNextPayload',a)
+a=s.index('void SerialMavlink::ResetUplinkFrame(');b=s.index('\nbool SerialMavlink::GetNextPayload',a)
 code=r'''
 #include <cstdint>
 #include <cstring>
@@ -23,6 +23,7 @@ struct SerialMavlink {
     Buffer mavlinkOutputBuffer;
     std::vector<std::vector<uint8_t>> queued;
     bool queueSerialBytes(const uint8_t *p,uint16_t n){queued.emplace_back(p,p+n);return true;}
+    void ResetUplinkFrame();
     void forwardMessage(const uint8_t *);
 };
 '''+s[a:b]+r'''
@@ -31,6 +32,8 @@ int main(){
  damaged.forwardMessage(chunk);assert(damaged.queued.empty());
  chunk[1]=3;chunk[2]=0xfd;chunk[3]=100;chunk[4]=0;
  damaged.forwardMessage(chunk);assert(damaged.uplinkFrameLen==3);
+ damaged.ResetUplinkFrame();assert(damaged.uplinkFrameLen==0 && damaged.uplinkFrameExpected==0);
+ damaged.forwardMessage(chunk);
  nowMs+=2001;uint8_t complete[14]{};complete[1]=12;complete[2]=0xfd;
  damaged.forwardMessage(complete);assert(damaged.queued.size()==1 && damaged.queued[0].size()==12);
 

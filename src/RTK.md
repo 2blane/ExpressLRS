@@ -132,3 +132,11 @@ Both branches also include `tests/stubborn_reset_test.cpp`; build it with the
 `StubbornSender` and `StubbornReceiver` implementation files and include paths.
 This regression exercises reset after completion and delivery under packet/ACK
 loss using the production transport classes.
+
+Pilot recovery also distinguishes a successfully delivered ELRS block from a
+block abandoned after acknowledgement failures. Ranger drops the remainder of
+that MAVLink frame after resynchronization; Spectra clears its partial frame on
+the matching RF resync marker before processing new data. This prevents later
+blocks being appended across a missing block. The affected message is lost;
+the next fresh message starts cleanly. The resync path is covered by the real
+StubbornSender test and the production scheduler/receiver assembly tests.

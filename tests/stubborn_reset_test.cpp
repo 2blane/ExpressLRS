@@ -7,6 +7,15 @@ int main() {
     StubbornReceiver rx; uint8_t buffer[65]{};rx.setMaxPackageIndex(14);rx.SetDataToReceive(buffer,65);
     uint8_t data[5]={1,2,3,4,5};rx.ReceiveData(1,data,5);rx.ReceiveData(0,data,5);
     assert(rx.HasFinishedData());rx.ResetState();assert(!rx.HasFinishedData());
+    // A resync after repeated wrong ACKs is an abort, not delivery.
+    StubbornSender abandoned;abandoned.setMaxPackageIndex(14);
+    uint8_t large[62]{};abandoned.SetDataToTransmit(large,62);
+    uint8_t packet[5]{};abandoned.GetCurrentPayload(packet,5);
+    for(unsigned i=0;i<=abandoned.GetMaxPacketsBeforeResync();++i)
+        abandoned.ConfirmCurrentPayload(false);
+    assert(abandoned.IsActive());assert(abandoned.GetCurrentPayload(packet,5)==14);
+    abandoned.ConfirmCurrentPayload(true);assert(!abandoned.IsActive());
+    assert(abandoned.ConsumeTransferAbort());assert(!abandoned.ConsumeTransferAbort());
     // Real sender/receiver, with lost packets and lost acknowledgements.
     for(unsigned length: {2U,12U,62U}) {
         StubbornSender tx; tx.setMaxPackageIndex(14);rx.ResetState();
