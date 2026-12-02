@@ -1,0 +1,105 @@
+# Starbound RTK: broadcast and Pocket
+
+Build the matching `reverting-receiver` Spectra and `starbound-ranger` Ranger
+firmware. The new Ranger broadcast format requires the updated Spectra receiver;
+update both ends together. Remote power hardware, wake packets, and Ranger LED
+colors/flash handling are unchanged.
+
+## USB-only fleet operation
+
+Power Ranger without valid CRSF handset channels. It starts on the existing
+fixed-channel 2.4 GHz 250 Hz broadcast profile. Spectra still boots in receive-only
+broadcast mode, including after remote wake. The same fleet binding phrase/UID
+must be configured on both ends.
+
+Send MAVLink over USB at 460800 baud. Corrections must be `GPS_RTCM_DATA`
+messages (normally MAVLink 2), not a raw NTRIP/RTCM byte stream. Light and other
+MAVLink commands use the same input. Existing sleep/wake commands retain their
+existing behavior. Wake temporarily pauses normal RF traffic and clears old
+queued commands/corrections; resume sending fresh corrections afterward.
+
+Broadcast has no ACKs, return telemetry, hopping, or stick output. Each complete
+MAVLink frame is sent once using a versioned header, length, CRC16, and sequential
+5-byte fragments at DATA package indices 64 onward. Spectra discards incomplete,
+out-of-order, timed-out, or checksum-failing frames, then queues complete frames
+atomically to ArduPilot. Broadcast packet loss means a correction can be lost;
+there is no delivery guarantee or per-drone acknowledgement. Legacy short-frame
+broadcast reception remains available on Spectra.
+
+## Pocket and phone operation
+
+1. On the selected Spectra's screen, select Pilot. Its existing screen → ArduPilot
+   → ELRS UART command remains `MAV_CMD_USER_1`, param1=8, param2=0. Param2=2
+   returns the receiver to broadcast. A receiver reboot restores broadcast.
+2. Set the Pocket's external module to CRSF and connect Ranger. Receipt of fresh
+   handset channel data switches Ranger to the 333 Hz eight-channel hopping
+   MAVLink profile with 1:2 telemetry. Ranger latches Pilot until reboot; a stale
+   or disconnected handset does not make it resume fleet broadcasting.
+3. Connect the phone to Ranger USB and send MAVLink `GPS_RTCM_DATA`. Stick and
+   acknowledged data packets share the uplink; flight-controller MAVLink returns
+   on USB and supported telemetry is translated for the handset.
+
+The selected receiver's saved Pilot binding must match Ranger. Only the intended
+receiver should be in Pilot with that binding; the implementation does not add a
+new vehicle-selection UI or automatically command a fleet receiver into Pilot.
+Reboot Ranger without a handset to return to fleet broadcasting. Keep handset
+channels fresh: Pilot RF transmission stops after one second without RC input.
+
+## Correction processing and limits
+
+Ranger reconstructs RTCM messages from MAVLink fragments, restores MAVLink 2's
+trimmed trailing zeros, verifies the RTCM CRC, converts supported MSM7 observations
+to MSM4, recalculates CRCs, and rewraps corrections. Signed MAVLink frames pass
+unchanged rather than being converted and losing their signature.
+
+A 24-frame queue prioritizes corrections but services waiting non-RTCM traffic
+at least every fourth selected frame. An in-flight frame always finishes first.
+Overflow evicts the oldest queued correction preferentially; incoming corrections
+cannot evict a queue containing only commands. If the queue contains only commands,
+a new command can still evict its oldest command. Overflow can lose individual
+RTCM fragments; whole-epoch rate limiting is a separate best-effort policy.
+
+The epoch pacing budget is 800 MAVLink bytes/s in 250 Hz broadcast mode and
+650 bytes/s in Pilot. Broadcast has 1250 raw RF payload bytes/s before the new
+per-frame header and padding. The budgets reserve capacity for commands but are
+initial engineering limits, not measured field performance. The limiter bases
+its next admission decision on the previous accepted epoch's size and elapsed
+time; it is not a hard instantaneous cap. Non-MSM station messages bypass it.
+
+`SBTX` MAVLink STATUSTEXT counters report input/conversion/skips/queue drops and
+scheduled bytes every five seconds. These indicate transmitter processing, not
+successful reception or an RTK fix. Plain-text periodic USB diagnostics require
+`DEBUG_STARBOUND_RANGER`. Spectra includes broadcast transport rejection counts
+in its existing CRC/error diagnostic count. Pilot UART assembly prevents local
+RC/status messages from splitting relayed frames, and reports flow control at
+20 Hz (broadcast remains 1 Hz).
+
+## Validation
+
+Receiver:
+
+```sh
+bash src/build.sh
+c++ -std=c++11 -fsanitize=address,undefined -Isrc/include tests/starbound_broadcast_test.cpp -o /tmp/starbound-broadcast-test
+/tmp/starbound-broadcast-test
+python3 tests/receiver_mavlink_test.py
+```
+
+Ranger:
+
+```sh
+bash src/build.sh
+python3 tests/rtk_forwarding_test.py
+python3 tests/ranger_scheduler_test.py
+```
+
+Run each branch's existing remote-power host test as described in `REMOTE_POWER.md`.
+`src/elrsCombined.bin` is the combined serial image; use the build's
+`.pio/build/<environment>/firmware.bin` for a Wi-Fi application update. The build
+scripts print the serial offset. Do not interchange Ranger and Spectra images.
+
+Before flight, bench-check USB-only corrections plus light/sleep/wake commands,
+correction age/RTK fix on multiple receivers, Pocket stick latency and failsafe
+under continuous phone corrections, screen mode changes, and loss/reconnection of
+the handset. Host tests and builds do not verify RF range, actual RTK fixes, phone
+USB compatibility, or the screen/ArduPilot integration on hardware.

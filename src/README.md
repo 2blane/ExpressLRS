@@ -1,3 +1,5 @@
+For paired broadcast RTK and Pocket/phone operation, see [RTK.md](RTK.md).
+
 Run `./build.sh` to create `elrsCombined.bin` for the RadioMaster Ranger Nano.
 
 The build automatically selects the Ranger Nano hardware and enables the
