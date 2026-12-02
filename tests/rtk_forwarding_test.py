@@ -77,6 +77,26 @@ int main(){
             }
             assert(decodeQueued()==rtcm);
         }
+        if(wire.size()>1) {
+            queued.clear();starboundRangerRtcmNextFragment=-1;
+            starboundRangerObserveMavlink(wire.front().data(),wire.front().size());
+            nowMs+=2001;
+            for(unsigned i=1;i<wire.size();++i)starboundRangerObserveMavlink(wire[i].data(),wire[i].size());
+            assert(queued.empty());
+            starboundRangerHandleRtcmFrame(wire.front().data(),wire.front()[1]);
+            auto other=wire[1];other[5]^=1;
+            starboundRangerHandleRtcmFrame(other.data(),other[1]);
+            assert(starboundRangerRtcmNextFragment==-1 && queued.empty());
+        }
+        // Signed RTCM keeps its signature bytes, but retains correction classification.
+        auto signedWire=wire.front();signedWire[2]|=1;
+        auto checksum=starboundRangerMavlink2Crc(signedWire.data(),signedWire[1],MAVLINK_MSG_ID_GPS_RTCM_DATA_CRC);
+        signedWire[10+signedWire[1]]=checksum;signedWire[11+signedWire[1]]=checksum>>8;
+        signedWire.resize(signedWire.size()+13,0x55);queued.clear();
+        starboundRangerObserveMavlink(signedWire.data(),signedWire.size());
+        assert(queued.size()==1 && queued[0]==signedWire);
+        auto broken=wire.front();broken[broken.size()-1]^=1;queued.clear();
+        starboundRangerObserveMavlink(broken.data(),broken.size());assert(queued.empty());
         if(wire.size()>2) {
             queued.clear();starboundRangerRtcmNextFragment=-1;
             starboundRangerObserveMavlink(wire.front().data(),wire.front().size());
@@ -92,7 +112,7 @@ int main(){
         uint8_t wire[280];auto len=mavlink_msg_to_send_buffer(wire,&msg);
         for(unsigned split=0;split<=len;++split) {
             queued.clear();starboundRangerMavlinkFrameLen=0;
-            starboundRangerObserveMavlink(wire,split);starboundRangerObserveMavlink(wire+split,len-split);
+            starboundRangerObserveMavlink(wire,split);nowMs+=20;starboundRangerObserveMavlink(wire+split,len-split);
             assert(queued.size()==1 && queued[0]==std::vector<uint8_t>(wire,wire+len));
         }
     }

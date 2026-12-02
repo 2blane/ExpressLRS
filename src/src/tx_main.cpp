@@ -99,6 +99,7 @@ struct StarboundRangerQueuedFrame
 {
   uint16_t size;
   bool isRtcm;
+  uint32_t queuedAt;
   uint8_t data[STARBOUND_RANGER_MAX_MAVLINK_FRAME];
 };
 static StarboundRangerQueuedFrame starboundRangerQueue[STARBOUND_RANGER_QUEUE_DEPTH];
@@ -409,6 +410,7 @@ static void starboundRangerQueueMavlinkFrame(const uint8_t *frame, uint16_t fram
   memcpy(queued.data, frame, frameLen);
   queued.size = frameLen;
   queued.isRtcm = isRtcm;
+  queued.queuedAt = millis();
   starboundRangerQueueWrite = (starboundRangerQueueWrite + 1) % STARBOUND_RANGER_QUEUE_DEPTH;
   ++starboundRangerQueueCount;
 #if defined(PLATFORM_ESP32)
@@ -435,6 +437,8 @@ static uint8_t starboundRangerRtcmBuf[STARBOUND_RTCM_MAX_LEN];
 static uint16_t starboundRangerRtcmBufLen = 0;
 static int8_t starboundRangerRtcmNextFragment = -1;
 static uint8_t starboundRangerRtcmInSequence = 0;
+static uint8_t starboundRangerRtcmSysId = 0, starboundRangerRtcmCompId = 0;
+static uint32_t starboundRangerRtcmLastFragmentMs = 0;
 static uint8_t starboundRangerRtcmOutSequence = 0;
 static uint8_t starboundRangerRtcmConverted[STARBOUND_RTCM_MAX_LEN];
 static volatile uint32_t starboundRangerRtcmConvertedCount = 0;
@@ -743,13 +747,19 @@ static void starboundRangerHandleRtcmFrame(const uint8_t *frame, uint8_t payload
   {
     starboundRangerRtcmBufLen = 0;
     starboundRangerRtcmInSequence = sequence;
+    starboundRangerRtcmSysId = sysId;
+    starboundRangerRtcmCompId = compId;
+    starboundRangerRtcmLastFragmentMs = millis();
     starboundRangerRtcmNextFragment = 0;
   }
-  if (starboundRangerRtcmNextFragment != fragmentId || sequence != starboundRangerRtcmInSequence)
+  if (starboundRangerRtcmNextFragment != fragmentId || sequence != starboundRangerRtcmInSequence ||
+      sysId != starboundRangerRtcmSysId || compId != starboundRangerRtcmCompId ||
+      uint32_t(millis() - starboundRangerRtcmLastFragmentMs) > 2000)
   {
     starboundRangerRtcmNextFragment = -1;
     return;
   }
+  starboundRangerRtcmLastFragmentMs = millis();
   memcpy(starboundRangerRtcmBuf + starboundRangerRtcmBufLen, data, len);
   starboundRangerRtcmBufLen += len;
   ++starboundRangerRtcmNextFragment;
@@ -799,6 +809,17 @@ static bool ICACHE_RAM_ATTR starboundRangerPackDataUl(OTA_Packet_s *otaPkt)
 #else
       noInterrupts();
 #endif
+      for (uint8_t i = 0; i < starboundRangerQueueCount;)
+      {
+        const auto &frame = starboundRangerQueue[(starboundRangerQueueRead + i) % STARBOUND_RANGER_QUEUE_DEPTH];
+        if (frame.isRtcm && uint32_t(millis() - frame.queuedAt) > 2000)
+        {
+          starboundRangerRemoveQueuedFrame(i);
+          ++starboundRangerRtcmQueueDrops;
+          ++starboundRangerQueueDrops;
+        }
+        else ++i;
+      }
       if (starboundRangerQueueCount > 0)
       {
         // RTCM first, but every 4th frame goes to queued GCS traffic so an RTCM
@@ -823,7 +844,7 @@ static bool ICACHE_RAM_ATTR starboundRangerPackDataUl(OTA_Packet_s *otaPkt)
         if (firstRtcm >= 0 && (firstOther < 0 || consecutiveRtcm < 3))
         {
           selectedOffset = firstRtcm;
-          ++consecutiveRtcm;
+          if (consecutiveRtcm < 3) ++consecutiveRtcm;
         }
         else
         {
@@ -907,7 +928,7 @@ static void starboundRangerObserveMavlink(const uint8_t *buffer, uint16_t buffer
 {
   constexpr uint8_t MAVLINK2_STX = 0xfd;
   constexpr uint8_t MAVLINK2_IFLAG_SIGNED = 0x01;
-  constexpr uint32_t MAVLINK_INTERBYTE_TIMEOUT_US = 5000;
+  constexpr uint32_t MAVLINK_INTERBYTE_TIMEOUT_US = 1000000;
   const uint32_t now = micros();
   if (starboundRangerMavlinkFrameLen > 0 &&
       (uint32_t)(now - starboundRangerMavlinkLastByteUs) > MAVLINK_INTERBYTE_TIMEOUT_US)
@@ -961,7 +982,8 @@ static void starboundRangerObserveMavlink(const uint8_t *buffer, uint16_t buffer
     // The local inspection and RTCM conversion below operate on MAVLink2.
     if (!v2)
     {
-      starboundRangerQueueMavlinkFrame(starboundRangerMavlinkFrame, frameLen, false);
+      starboundRangerQueueMavlinkFrame(starboundRangerMavlinkFrame, frameLen,
+          starboundRangerMavlinkFrame[5] == MAVLINK_MSG_ID_GPS_RTCM_DATA);
       starboundRangerMavlinkFrameLen = 0;
       continue;
     }
@@ -977,8 +999,7 @@ static void starboundRangerObserveMavlink(const uint8_t *buffer, uint16_t buffer
         ((uint32_t)starboundRangerMavlinkFrame[9] << 16);
       // MAVLink2 trims trailing zero bytes, so short RTCM fragments arrive with
       // payloadLen < MIN_LEN; the CRC is computed over the trimmed payload.
-      const bool isRtcm = !(starboundRangerMavlinkFrame[2] & MAVLINK2_IFLAG_SIGNED) &&
-        msgId == MAVLINK_MSG_ID_GPS_RTCM_DATA &&
+      const bool isRtcm = msgId == MAVLINK_MSG_ID_GPS_RTCM_DATA &&
         payloadLen > 0 && payloadLen <= MAVLINK_MSG_ID_GPS_RTCM_DATA_MIN_LEN &&
         starboundRangerMavlink2Crc(starboundRangerMavlinkFrame, payloadLen,
                                    MAVLINK_MSG_ID_GPS_RTCM_DATA_CRC) ==
@@ -986,7 +1007,15 @@ static void starboundRangerObserveMavlink(const uint8_t *buffer, uint16_t buffer
            ((uint16_t)starboundRangerMavlinkFrame[11 + payloadLen] << 8));
       if (isRtcm)
       {
-        starboundRangerHandleRtcmFrame(starboundRangerMavlinkFrame, payloadLen);
+        if (starboundRangerMavlinkFrame[2] & MAVLINK2_IFLAG_SIGNED)
+          starboundRangerQueueMavlinkFrame(starboundRangerMavlinkFrame, frameLen, true);
+        else
+          starboundRangerHandleRtcmFrame(starboundRangerMavlinkFrame, payloadLen);
+      }
+      else if (msgId == MAVLINK_MSG_ID_GPS_RTCM_DATA)
+      {
+        starboundRangerRtcmNextFragment = -1;
+        ++starboundRangerRtcmThinned;
       }
       else
       {
@@ -1013,6 +1042,17 @@ static uint8_t starboundRangerVehicleSysId = 1;
 static volatile bool starboundRangerVehicleArmed = false;
 static volatile uint32_t starboundRangerLastHeartbeatMs = 0;
 static const char *volatile starboundRangerPendingNotice = nullptr;
+static mavlink_message_t starboundHeartbeatRx{};
+static mavlink_status_t starboundHeartbeatStatus{};
+
+static bool starboundRangerVehicleIsArmed()
+{
+  // A known armed vehicle remains guarded if its telemetry disappears.
+  // Otherwise use fresh autopilot state, with the handset as startup fallback.
+  return starboundRangerLastHeartbeatMs != 0 &&
+      (starboundRangerVehicleArmed || uint32_t(millis() - starboundRangerLastHeartbeatMs) < 3000)
+      ? starboundRangerVehicleArmed : isArmed;
+}
 
 static void starboundRangerTrackDownlink(const uint8_t *data, uint8_t count)
 {
@@ -1021,6 +1061,19 @@ static void starboundRangerTrackDownlink(const uint8_t *data, uint8_t count)
   for (uint8_t i = 0; i < count; ++i)
   {
     const uint8_t c = data[i];
+    mavlink_message_t message;
+    mavlink_status_t status;
+    if (mavlink_frame_char_buffer(&starboundHeartbeatRx, &starboundHeartbeatStatus,
+            c, &message, &status) == MAVLINK_FRAMING_OK &&
+        message.msgid == MAVLINK_MSG_ID_HEARTBEAT &&
+        message.compid == MAV_COMP_ID_AUTOPILOT1 && message.sysid != 0 && message.sysid != 255)
+    {
+      mavlink_heartbeat_t heartbeat{};
+      mavlink_msg_heartbeat_decode(&message, &heartbeat);
+      starboundRangerVehicleArmed = (heartbeat.base_mode & MAV_MODE_FLAG_ARMED) != 0;
+      starboundRangerLastHeartbeatMs = millis();
+      starboundRangerVehicleSysId = message.sysid;
+    }
     if (starboundRangerDlRemaining > 0)
     {
       --starboundRangerDlRemaining;
@@ -1057,24 +1110,10 @@ static void starboundRangerTrackDownlink(const uint8_t *data, uint8_t count)
       }
     }
 
-    const uint8_t sysId = v2 ? h[5] : h[3];
-    const uint8_t compId = v2 ? h[6] : h[4];
-    const uint32_t msgId = v2 ? ((uint32_t)h[7] | ((uint32_t)h[8] << 8) | ((uint32_t)h[9] << 16)) : h[5];
     starboundRangerDlRemaining = frameLen - starboundRangerDlHeaderLen;
     starboundRangerDlHeaderLen = 0;
 
-    if (sysId != 0 && sysId != 255)
-    {
-      starboundRangerVehicleSysId = sysId;
-    }
-    // MAVLink2 may trim a zero base_mode, which then means disarmed.
-    if (msgId == MAVLINK_MSG_ID_HEARTBEAT && compId == MAV_COMP_ID_AUTOPILOT1 && sysId != 255)
-    {
-      const bool baseModePresent = h[1] > HEARTBEAT_BASE_MODE_OFFSET;
-      starboundRangerVehicleArmed = baseModePresent &&
-        (h[headerLen + HEARTBEAT_BASE_MODE_OFFSET] & MAV_MODE_FLAG_ARMED) != 0;
-      starboundRangerLastHeartbeatMs = millis();
-    }
+
   }
 }
 
@@ -2105,7 +2144,13 @@ static void CheckReadyToSend()
   if (RxWiFiReadyToSend)
   {
     RxWiFiReadyToSend = false;
-    if (!isArmed)
+    if (
+#if defined(STARBOUND_RANGER)
+        starboundRangerPilot && connectionState == connected && !starboundRangerVehicleIsArmed()
+#else
+        !isArmed
+#endif
+        )
     {
       SendRxWiFiOverMSP();
     }
@@ -2330,9 +2375,15 @@ static void discardWakeSerialInput()
 static void sendRemoteWakeBurst()
 {
   if (!remoteWakePending) return;
-  if (isArmed || InBindingMode ||
+  const bool vehicleArmed =
+#if defined(STARBOUND_RANGER)
+      starboundRangerVehicleIsArmed();
+#else
+      isArmed;
+#endif
+  if (vehicleArmed || InBindingMode ||
       (connectionState >= MODE_STATES && connectionState != noCrossfire) || GPIO_PIN_SCK == UNDEF_PIN) {
-    reportRemoteWake(isArmed ? "blocked_armed" : InBindingMode ? "blocked_binding" :
+    reportRemoteWake(vehicleArmed ? "blocked_armed" : InBindingMode ? "blocked_binding" :
                      GPIO_PIN_SCK == UNDEF_PIN ? "blocked_hardware" : "blocked_mode");
     remoteWakePending = false;
     return;
@@ -2381,6 +2432,11 @@ static void sendRemoteWakeBurst()
   starboundRangerRxWifiPending = false;
   portEXIT_CRITICAL(&starboundRangerQueueMux);
   starboundRangerMavlinkFrameLen = 0;
+  starboundRangerDlRemaining = 0;
+  starboundRangerDlHeaderLen = 0;
+  starboundRangerDlHeaderNeeded = 0;
+  starboundHeartbeatRx = {};
+  starboundHeartbeatStatus = {};
 #endif
   discardWakeSerialInput();
   const bool configured = Radio.WakeConfigure();

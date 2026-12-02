@@ -18,6 +18,7 @@ code=r'''
 #define MSP_ELRS_SET_RX_WIFI_MODE 14
 #define PACKET_TYPE_DATA 1
 static void noInterrupts(){} static void interrupts(){}
+static uint32_t nowMs=1; static uint32_t millis(){return nowMs;}
 static bool OtaIsFullRes=false,starboundRangerHasSeenMavlink=false;
 struct StubbornReceiver {bool GetCurrentConfirm(){return false;}};
 struct StubbornSender {
@@ -64,6 +65,13 @@ int main(){
    assert(received==frame);
   }
  }
+ // Expired corrections drop while an old command remains deliverable.
+ reset(false);std::vector<uint8_t> stale(12);stale[0]=0xfd;
+ starboundRangerQueueMavlinkFrame(stale.data(),12,true);
+ stale[3]=99;starboundRangerQueueMavlinkFrame(stale.data(),12,false);
+ nowMs+=2001;OTA_Packet_s expiredPacket{};StarboundBroadcast::Receiver expiredRx;
+ while(starboundRangerPackDataUl(&expiredPacket))expiredRx.receive(expiredPacket.std.data_ul.packageIndex,expiredPacket.std.data_ul.payload,nowMs);
+ assert(expiredRx.ready && expiredRx.data[3]==99);
  // Under continuous corrections, a waiting command is selected within four frames.
  reset(false);std::vector<uint8_t> frame(12);frame[0]=0xfd;
  for(unsigned i=0;i<8;++i){frame[3]=i;starboundRangerQueueMavlinkFrame(frame.data(),12,true);}
